@@ -32,14 +32,17 @@ struct CustomDetectorRuntimeTests {
     try MPImage(rgbaData: Array(repeating: 255, count: 32 * 32 * 4), width: 32, height: 32)
   }
 
+  // The fixtures return normalized center (0.375, 0.625) and size (0.25, 0.125).
   private func checkYOLO(_ result: ObjectDetectorResult, timestamp: Int) throws {
     #expect(result.timestampInMilliseconds == timestamp)
     #expect(result.detections.count == 1)
     let detection = try #require(result.detections.first)
     let category = try #require(detection.categories.first)
     #expect(abs(category.score - 0.9) < 0.001)
-    #expect(detection.boundingBox.midX == 16)
-    #expect(detection.boundingBox.midY == 16)
+    #expect(detection.boundingBox.midX == 12)
+    #expect(detection.boundingBox.midY == 20)
+    #expect(detection.boundingBox.width == 8)
+    #expect(detection.boundingBox.height == 4)
   }
 
   private func checkOriented(_ result: OrientedObjectDetectorResult, timestamp: Int) throws {
@@ -48,8 +51,10 @@ struct CustomDetectorRuntimeTests {
     let detection = try #require(result.detections.first)
     let category = try #require(detection.categories.first)
     #expect(abs(category.score - 0.9) < 0.001)
-    #expect(abs(detection.center.x - 16) < 0.01)
-    #expect(abs(detection.center.y - 16) < 0.01)
+    #expect(abs(detection.center.x - 12) < 0.01)
+    #expect(abs(detection.center.y - 20) < 0.01)
+    #expect(abs(detection.size.width - 8) < 0.01)
+    #expect(abs(detection.size.height - 4) < 0.01)
     #expect(abs(detection.rotation - 0.25) < 0.01)
   }
 
