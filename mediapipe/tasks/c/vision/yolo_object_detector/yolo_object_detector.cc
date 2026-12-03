@@ -59,7 +59,6 @@ using ::mediapipe::tasks::c::components::containers::
     CppConvertToDetectionResult;
 using ::mediapipe::tasks::c::core::CppConvertToBaseOptions;
 using ::mediapipe::tasks::c::core::ResultCallback;
-using ::mediapipe::tasks::c::core::ToMpStatus;
 using ::mediapipe::tasks::c::vision::core::CppConvertToImageProcessingOptions;
 using ::mediapipe::tasks::vision::core::RunningMode;
 using CppYoloResult = YoloNs::YoloObjectDetectorResult;
@@ -76,7 +75,6 @@ YoloNs::YoloObjectDetector* GetCppDetector(MpYoloObjectDetectorPtr wrapper) {
 }  // namespace
 
 void CppConvertToDetectorOptions(const MpYoloObjectDetectorOptions& in,
-                                 bool use_tracking_options_v2,
                                  YoloNs::YoloObjectDetectorOptions* out) {
   out->display_names_locale =
       in.display_names_locale ? std::string(in.display_names_locale) : "en";
@@ -96,56 +94,36 @@ void CppConvertToDetectorOptions(const MpYoloObjectDetectorOptions& in,
       static_cast<YoloNs::YoloObjectDetectorOptions::Layout>(in.layout);
   out->num_classes = in.num_classes;
   CppConvertToTilingOptions(in.tiling, &out->tiling);
-  if (use_tracking_options_v2) {
-    CppConvertToTrackingOptionsV2(in.tracking, &out->tracking);
-  } else {
-    CppConvertToTrackingOptions(in.tracking, &out->tracking);
-  }
+  CppConvertToTrackingOptions(in.tracking, &out->tracking);
 }
 
 absl::Status CppYoloObjectDetectorCreate(
     const MpYoloObjectDetectorOptions& options,
-    bool use_tracking_options_v2,
-    MpYoloObjectDetectorPtr* detector_out,
-    MpYoloObjectDetectorResultCallback result_callback = nullptr,
-    void* user_data = nullptr) {
+    MpYoloObjectDetectorPtr* detector_out) {
   auto cpp_options = std::make_unique<YoloNs::YoloObjectDetectorOptions>();
 
   CppConvertToBaseOptions(options.base_options, &cpp_options->base_options);
-  CppConvertToDetectorOptions(options, use_tracking_options_v2,
-                              cpp_options.get());
+  CppConvertToDetectorOptions(options, cpp_options.get());
   cpp_options->running_mode = static_cast<RunningMode>(options.running_mode);
 
   if (cpp_options->running_mode == RunningMode::LIVE_STREAM) {
-    const auto legacy_callback = options.result_callback;
-    if (legacy_callback == nullptr && result_callback == nullptr) {
+    if (!options.result_callback) {
       return absl::InvalidArgumentError(
           "Provided null pointer to callback function.");
     }
+    const ResultCallback callback(options.result_callback,
+                                  options.result_callback_user_data);
     cpp_options->result_callback =
-        [legacy_callback, result_callback, user_data](
-            absl::StatusOr<CppYoloResult> cpp_result, const Image& image,
-            int64_t timestamp) {
+        [callback](absl::StatusOr<CppYoloResult> cpp_result,
+                   const Image& image, int64_t timestamp) {
           MpImageInternal mp_image({.image = image});
           if (!cpp_result.ok()) {
-            if (result_callback) {
-              ResultCallback(result_callback, user_data)
-                  .InvokeWithError(cpp_result.status(), &mp_image,
-                                   timestamp);
-            } else {
-              legacy_callback(ToMpStatus(cpp_result.status()), nullptr,
-                              &mp_image, timestamp);
-            }
+            callback.InvokeWithError(cpp_result.status(), &mp_image, timestamp);
             return;
           }
           MpYoloObjectDetectorResult result;
           CppConvertToDetectionResult(*cpp_result, &result);
-          if (result_callback) {
-            ResultCallback(result_callback, user_data)
-                .InvokeWithResult(&result, &mp_image, timestamp);
-          } else {
-            legacy_callback(kMpOk, &result, &mp_image, timestamp);
-          }
+          callback.InvokeWithResult(&result, &mp_image, timestamp);
           CppCloseDetectionResult(&result);
         };
   }
@@ -233,28 +211,7 @@ MpStatus MpYoloObjectDetectorCreate(struct MpYoloObjectDetectorOptions* options,
                                     MpYoloObjectDetectorPtr* detector_out,
                                     char** error_msg) {
   absl::Status status = mediapipe::tasks::c::vision::yolo_object_detector::
-      CppYoloObjectDetectorCreate(*options, /*use_tracking_options_v2=*/false,
-                                  detector_out);
-  return mediapipe::tasks::c::core::HandleStatus(status, error_msg);
-}
-
-MpStatus MpYoloObjectDetectorCreateV2(
-    struct MpYoloObjectDetectorOptions* options,
-    MpYoloObjectDetectorPtr* detector_out, char** error_msg) {
-  absl::Status status = mediapipe::tasks::c::vision::yolo_object_detector::
-      CppYoloObjectDetectorCreate(*options, /*use_tracking_options_v2=*/true,
-                                  detector_out);
-  return mediapipe::tasks::c::core::HandleStatus(status, error_msg);
-}
-
-MpStatus MpYoloObjectDetectorCreateWithCallback(
-    struct MpYoloObjectDetectorOptions* options,
-    MpYoloObjectDetectorResultCallback result_callback, void* user_data,
-    MpYoloObjectDetectorPtr* detector_out, char** error_msg) {
-  absl::Status status = mediapipe::tasks::c::vision::yolo_object_detector::
-      CppYoloObjectDetectorCreate(
-          *options, /*use_tracking_options_v2=*/true, detector_out,
-          result_callback, user_data);
+      CppYoloObjectDetectorCreate(*options, detector_out);
   return mediapipe::tasks::c::core::HandleStatus(status, error_msg);
 }
 

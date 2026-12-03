@@ -1,29 +1,30 @@
 # Building the Swift Vision SDK
 
-The development checkout includes `YoloObjectDetector` and `OrientedObjectDetector` in
-the Swift `MediaPipeTasksVision` module. Both use the existing native detector graph
-and support image, video and live stream modes. Configure tiled inference and
-tracking through the detector options. Detections expose an optional `trackID`.
+The dev package includes `YoloObjectDetector` and `OrientedObjectDetector` in
+`MediaPipeTasksVision`. Both use the native C++ detector graphs and support image,
+video, and live-stream modes. The public build includes the Vision tasks whose C
+implementations ship in this repository.
 
-Build the iOS C XCFramework from the repository root on a Mac with Xcode.
+## Build and use the package
+
+Build the native iOS XCFramework on a Mac with Xcode.
 
 ```sh
 bazel build --config=ios -c opt --apple_generate_dsym=false \
   --define OPENCV=source //mediapipe/tasks/c:MediaPipeTasksVisionC
 ```
 
-Extract the XCFramework from the Bazel output and build the Swift XCFramework
-with Swift 6. Embed both frameworks in the app. The root SwiftPM manifest points
-to published upstream binaries. Use the locally built pair to access the
-development detectors.
+Extract `MediaPipeTasksVisionC.xcframework` from the Bazel output archive. Then
+build and stage the two frameworks for the root Swift package.
 
 ```sh
 python3 mediapipe/tasks/ios/build_swift_vision.py \
-  --vision-c /path/to/MediaPipeTasksVisionC.xcframework \
-  --output /path/to/MediaPipeTasksVision.xcframework
+  --vision-c /path/to/MediaPipeTasksVisionC.xcframework
 ```
 
-Existing iOS callers can create either detector with a model path and class count.
+Add this checkout as a local Swift package in Xcode and select the
+`MediaPipeTasksVision` product. The product loads both frameworks from
+`ios-artifacts`.
 
 ```swift
 import MediaPipeTasksVision
@@ -35,9 +36,19 @@ let rotatedDetector = try OrientedObjectDetector(modelPath: rotatedModelPath, nu
 let rotatedDetections = try rotatedDetector.detect(image: image).detections
 ```
 
-Compile the Swift module and type-check the regression tests with the iOS
-simulator SDK without building native dependencies.
+## Verify the SDK
+
+Run the Swift package tests on an iOS 17 or newer simulator after staging the
+frameworks. The bundled synthetic TFLite models exercise image inference, video
+timestamps, and live-stream results through the C API.
 
 ```sh
-python3 mediapipe/tasks/ios/build_swift_vision.py --check
+xcodebuild test -scheme MediaPipeTasksVision \
+  -destination 'platform=iOS Simulator,id=SIMULATOR_UDID'
 ```
+
+For a source-only check without the native build, run
+`python3 mediapipe/tasks/ios/build_swift_vision.py --check`.
+
+The C and Python bindings use the current C ABI. Build the native library and
+bindings from the same checkout.

@@ -53,25 +53,24 @@ public final class YoloObjectDetector {
       )
     }
 
-    let callback: MpYoloObjectDetectorResultCallback? =
-      liveStreamContext == nil
-      ? nil
-      : {
-        VisionLiveStreamContext.receive(
-          userData: $0, status: $1, errorMessage: $2, result: $3, image: $4, timestampMs: $5)
-      }
     var detectorPtr: MpYoloObjectDetectorPtr?
     try withExtendedLifetime(liveStreamContext) {
       try options.withCOptions { cOptionsPtr in
+        if let liveStreamContext {
+          cOptionsPtr.pointee.result_callback = {
+            VisionLiveStreamContext.receive(
+              userData: $0, status: $1, errorMessage: $2, result: $3, image: $4, timestampMs: $5)
+          }
+          cOptionsPtr.pointee.result_callback_user_data = liveStreamContext.userData
+        }
         try MpStatus.check(defaultMessage: "Failed to create YoloObjectDetector.") { errorMsg in
-          MpYoloObjectDetectorCreateWithCallback(
-            cOptionsPtr, callback, liveStreamContext?.userData, &detectorPtr, &errorMsg)
+          MpYoloObjectDetectorCreate(cOptionsPtr, &detectorPtr, &errorMsg)
         }
       }
     }
     guard let detectorPtr else {
       throw TasksError.internalError(
-        "MpYoloObjectDetectorCreateWithCallback succeeded without returning a task.")
+        "MpYoloObjectDetectorCreate succeeded without returning a task.")
     }
     self.cDetector = detectorPtr
     self.runner = runner

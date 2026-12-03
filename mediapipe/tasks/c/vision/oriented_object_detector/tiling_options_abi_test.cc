@@ -50,10 +50,12 @@ static_assert(offsetof(MpOrientedObjectDetectorOptions, tracking) ==
                   offsetof(MpOrientedObjectDetectorOptions, tiling) +
                       sizeof(MpOrientedTilingOptions),
               "tracking must immediately follow tiling");
-static_assert(offsetof(MpOrientedObjectDetectorOptions, tiling) == 144,
+static_assert(offsetof(MpOrientedObjectDetectorOptions, tiling) == 216,
               "parent prefix size pinned for the Python ctypes mirror");
-static_assert(offsetof(MpOrientedObjectDetectorOptions, result_callback) == 216, "");
-static_assert(sizeof(MpOrientedObjectDetectorOptions) == 224, "");
+static_assert(offsetof(MpOrientedObjectDetectorOptions, result_callback) == 288, "");
+static_assert(offsetof(MpOrientedObjectDetectorOptions, result_callback_user_data) == 296,
+              "callback context offset pinned for the Python ctypes mirror");
+static_assert(sizeof(MpOrientedObjectDetectorOptions) == 304, "");
 
 namespace {
 TEST(OrientedTilingOptionsAbiTest, LayoutPinned) { SUCCEED(); }

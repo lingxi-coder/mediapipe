@@ -26,6 +26,7 @@ public struct LiveStreamEvent<Value: Sendable>: Sendable {
 }
 
 /// Collects asynchronously delivered live-stream callbacks with a bounded wait timeout.
+@available(iOS 16.0, macOS 13.0, *)
 public final class LiveStreamCollector<Element: Sendable>: Sendable {
   /// Error thrown when fewer than `expectedCount` events arrive within `timeout`.
   public struct TimeoutError: Error, CustomStringConvertible {
@@ -139,6 +140,7 @@ public final class LiveStreamCollector<Element: Sendable>: Sendable {
   }
 }
 
+@available(iOS 16.0, macOS 13.0, *)
 extension LiveStreamCollector {
   /// Convenience overload for Vision live-stream callbacks delivering `(outcome, timestamp)`.
   public func record<Value: Sendable>(

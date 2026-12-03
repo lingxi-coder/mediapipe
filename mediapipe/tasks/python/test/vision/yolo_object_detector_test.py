@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests for YOLO object detector."""
 
+import ctypes
 import os
 import unittest
 from unittest import mock
@@ -22,7 +23,6 @@ from absl.testing import parameterized
 
 from mediapipe.tasks.python.components.containers import detections as detections_module
 from mediapipe.tasks.python.core import base_options as base_options_module
-from mediapipe.tasks.python.test import test_utils
 from mediapipe.tasks.python.vision import yolo_object_detector
 from mediapipe.tasks.python.vision.core import image as image_module
 from mediapipe.tasks.python.vision.core import vision_task_running_mode as running_mode_module
@@ -40,10 +40,17 @@ _IMAGE_FILE = 'cats_and_dogs.jpg'
 _TEST_DATA_DIR = 'mediapipe/tasks/testdata/vision'
 
 
+def _get_test_data_path(path):
+  # Import the native image fixture utilities only for tests that use them.
+  from mediapipe.tasks.python.test import test_utils  # pylint: disable=import-outside-toplevel
+
+  return test_utils.get_test_data_path(path)
+
+
 def _model_available() -> bool:
   """Returns True iff the YOLO model fixture is present on disk."""
   try:
-    path = test_utils.get_test_data_path(
+    path = _get_test_data_path(
         os.path.join(_TEST_DATA_DIR, _MODEL_FILE)
     )
     return os.path.exists(path)
@@ -192,10 +199,14 @@ class YoloObjectDetectorTest(parameterized.TestCase):
         )
     create_from_options.assert_not_called()
 
-  def test_ctypes_uses_versioned_create_entry_point(self):
+  def test_ctypes_uses_current_create_entry_point(self):
     self.assertEqual(
         yolo_object_detector._CTYPES_SIGNATURES[0].func_name,  # pylint: disable=protected-access
-        'MpYoloObjectDetectorCreateV2',
+        'MpYoloObjectDetectorCreate',
+    )
+    self.assertEqual(
+        yolo_object_detector._C_TYPES_RESULT_CALLBACK._argtypes_[:3],  # pylint: disable=protected-access
+        (ctypes.c_void_p, ctypes.c_int32, ctypes.c_char_p),
     )
 
   def test_options_construct_without_model(self):
@@ -270,8 +281,6 @@ class YoloObjectDetectorTest(parameterized.TestCase):
 
   def test_build_tiling_options_c_marshalling(self):
     """The dataclass->ctypes marshalling fills the struct; no model needed."""
-    import ctypes  # pylint: disable=g-import-not-at-top
-
     tiling = yolo_object_detector.TilingOptions(
         tile_rows=2,
         tile_cols=3,
@@ -310,8 +319,6 @@ class YoloObjectDetectorTest(parameterized.TestCase):
 
   def test_ctypes_tiling_layout_matches_c_abi(self):
     """ctypes tiling structs byte-match the C header (see tiling_options_abi_test.cc)."""
-    import ctypes  # pylint: disable=g-import-not-at-top
-
     self.assertEqual(ctypes.sizeof(yolo_object_detector.MpTileRectC), 16)
     self.assertEqual(ctypes.sizeof(yolo_object_detector.MpTilingOptionsC), 48)
 
@@ -338,12 +345,13 @@ class YoloObjectDetectorTest(parameterized.TestCase):
     # Absolute anchors mirroring tiling_options_abi_test.cc: these cross-check
     # the whole parent prefix (base_options + scalars), not just tiling's
     # relative placement.
-    self.assertEqual(options_c.tiling.offset, 136)
+    self.assertEqual(options_c.tiling.offset, 208)
     # tracking (sizeof 32) sits between tiling and result_callback; the parent's
     # result_callback offset and sizeof are pinned by the tracking layout test.
-    self.assertEqual(options_c.tracking.offset, 184)
-    self.assertEqual(options_c.result_callback.offset, 216)
-    self.assertEqual(ctypes.sizeof(options_c), 224)
+    self.assertEqual(options_c.tracking.offset, 256)
+    self.assertEqual(options_c.result_callback.offset, 288)
+    self.assertEqual(options_c.result_callback_user_data.offset, 296)
+    self.assertEqual(ctypes.sizeof(options_c), 304)
 
   def test_build_tracking_options_c_marshalling(self):
     """The dataclass->ctypes marshalling fills the struct; no model needed."""
@@ -387,8 +395,6 @@ class YoloObjectDetectorTest(parameterized.TestCase):
 
   def test_ctypes_tracking_layout_matches_c_abi(self):
     """ctypes tracking struct byte-matches the C header (tracking_options_abi_test.cc)."""
-    import ctypes  # pylint: disable=g-import-not-at-top
-
     self.assertEqual(ctypes.sizeof(yolo_object_detector.MpTrackingOptionsC), 32)
     offsets = {
         f[0]: getattr(yolo_object_detector.MpTrackingOptionsC, f[0]).offset
@@ -408,17 +414,18 @@ class YoloObjectDetectorTest(parameterized.TestCase):
     )
 
     options_c = yolo_object_detector.MpYoloObjectDetectorOptionsC
-    self.assertEqual(options_c.tracking.offset, 184)
-    self.assertEqual(options_c.result_callback.offset, 216)
-    self.assertEqual(ctypes.sizeof(options_c), 224)
+    self.assertEqual(options_c.tracking.offset, 256)
+    self.assertEqual(options_c.result_callback.offset, 288)
+    self.assertEqual(options_c.result_callback_user_data.offset, 296)
+    self.assertEqual(ctypes.sizeof(options_c), 304)
 
   @unittest.skipUnless(_MODEL_PRESENT, 'yolov8n.tflite fixture not present; skipping inference test')
   def test_detect_image(self):
     """Runs inference and validates the detection result structure."""
-    model_path = test_utils.get_test_data_path(
+    model_path = _get_test_data_path(
         os.path.join(_TEST_DATA_DIR, _MODEL_FILE)
     )
-    image_path = test_utils.get_test_data_path(
+    image_path = _get_test_data_path(
         os.path.join(_TEST_DATA_DIR, _IMAGE_FILE)
     )
     image = _Image.create_from_file(image_path)
@@ -461,10 +468,10 @@ class YoloObjectDetectorTest(parameterized.TestCase):
     Note: cats_and_dogs.jpg is detectable without tiling, so this verifies the
     tiling path runs and returns a valid result, not tiling efficacy.
     """
-    model_path = test_utils.get_test_data_path(
+    model_path = _get_test_data_path(
         os.path.join(_TEST_DATA_DIR, _MODEL_FILE)
     )
-    image_path = test_utils.get_test_data_path(
+    image_path = _get_test_data_path(
         os.path.join(_TEST_DATA_DIR, _IMAGE_FILE)
     )
     image = _Image.create_from_file(image_path)

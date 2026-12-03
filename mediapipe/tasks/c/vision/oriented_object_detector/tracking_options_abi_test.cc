@@ -22,8 +22,8 @@ limitations under the License.
 // silently corrupted. 64-bit targets (int=4, float=4, bool=1, pointer=8,
 // native alignment); stable across arm64 / x86-64 / Windows LLP64.
 //
-// NOTE: the parent-layout pins below (tracking == 184, result_callback == 216,
-// sizeof == 224) are intentionally duplicated in the sibling
+// NOTE: the parent-layout pins below (tracking == 256, result_callback == 288,
+// sizeof == 304) are intentionally duplicated in the sibling
 // tiling_options_abi_test.cc as defense-in-depth; a parent reorder must update
 // both.
 
@@ -57,10 +57,12 @@ static_assert(offsetof(MpOrientedObjectDetectorOptions, tracking) ==
 // Absolute anchors so the Python layout test cross-checks the WHOLE parent
 // prefix, not just tracking's relative placement. If the prefix ever changes,
 // this fails loudly and the Python ctypes mirror must be updated in lockstep.
-static_assert(offsetof(MpOrientedObjectDetectorOptions, tracking) == 184,
+static_assert(offsetof(MpOrientedObjectDetectorOptions, tracking) == 256,
               "tracking offset pinned for the Python ctypes mirror");
-static_assert(offsetof(MpOrientedObjectDetectorOptions, result_callback) == 216, "");
-static_assert(sizeof(MpOrientedObjectDetectorOptions) == 224, "");
+static_assert(offsetof(MpOrientedObjectDetectorOptions, result_callback) == 288, "");
+static_assert(offsetof(MpOrientedObjectDetectorOptions, result_callback_user_data) == 296,
+              "callback context offset pinned for the Python ctypes mirror");
+static_assert(sizeof(MpOrientedObjectDetectorOptions) == 304, "");
 
 namespace {
 

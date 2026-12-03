@@ -52,15 +52,17 @@ static_assert(offsetof(MpYoloObjectDetectorOptions, tracking) ==
 // Absolute anchors so the Python layout test cross-checks the WHOLE parent
 // prefix, not just tracking's relative placement. If the prefix ever changes,
 // this fails loudly and the Python ctypes mirror must be updated in lockstep.
-static_assert(offsetof(MpYoloObjectDetectorOptions, tracking) == 184,
+static_assert(offsetof(MpYoloObjectDetectorOptions, tracking) == 256,
               "tracking offset pinned for the Python ctypes mirror");
-// NOTE: these parent-layout pins (result_callback == 216, sizeof == 224) are
+// NOTE: these parent-layout pins (result_callback == 288, sizeof == 304) are
 // intentionally duplicated in the sibling tiling_options_abi_test.cc as
 // defense-in-depth; a parent reorder must update both.
 // result_callback is 8-byte aligned and follows the appended 32-byte tracking
-// struct at offset 216.
-static_assert(offsetof(MpYoloObjectDetectorOptions, result_callback) == 216, "");
-static_assert(sizeof(MpYoloObjectDetectorOptions) == 224, "");
+// struct at offset 288.
+static_assert(offsetof(MpYoloObjectDetectorOptions, result_callback) == 288, "");
+static_assert(offsetof(MpYoloObjectDetectorOptions, result_callback_user_data) == 296,
+              "callback context offset pinned for the Python ctypes mirror");
+static_assert(sizeof(MpYoloObjectDetectorOptions) == 304, "");
 
 namespace {
 

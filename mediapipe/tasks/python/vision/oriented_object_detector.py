@@ -59,7 +59,9 @@ class TrackerType(enum.IntEnum):
 
 _C_TYPES_RESULT_CALLBACK = ctypes.CFUNCTYPE(
     None,
+    ctypes.c_void_p,  # user_data
     ctypes.c_int32,  # MpStatus
+    ctypes.c_char_p,  # error_msg
     ctypes.POINTER(oriented_detections_c_module.MpOrientedDetectionResultC),
     ctypes.c_void_p,  # MpImage
     ctypes.c_int64,  # timestamp_ms
@@ -179,12 +181,13 @@ class MpOrientedObjectDetectorOptionsC(ctypes.Structure):
       ('tiling', MpOrientedTilingOptionsC),
       ('tracking', MpOrientedTrackingOptionsC),
       ('result_callback', _C_TYPES_RESULT_CALLBACK),
+      ('result_callback_user_data', ctypes.c_void_p),
   ]
 
 
 _CTYPES_SIGNATURES = (
     mediapipe_c_utils.CStatusFunction(
-        'MpOrientedObjectDetectorCreateV2',
+        'MpOrientedObjectDetectorCreate',
         (
             ctypes.POINTER(MpOrientedObjectDetectorOptionsC),
             ctypes.POINTER(ctypes.c_void_p),
@@ -553,7 +556,7 @@ class OrientedObjectDetector:
         options.category_denylist
     )
     # tiles_keepalive holds the explicit_tiles backing array; it must stay
-    # referenced through the MpOrientedObjectDetectorCreateV2 call below (the C
+    # referenced through the MpOrientedObjectDetectorCreate call below (the C
     # converter copies the tiles into a std::vector synchronously during Create).
     tiling_c, tiles_keepalive = _build_oriented_tiling_options_c(options.tiling)
     tracking_c = _build_oriented_tracking_options_c(options.tracking)
@@ -585,7 +588,7 @@ class OrientedObjectDetector:
     )
 
     detector_handle = ctypes.c_void_p()
-    lib.MpOrientedObjectDetectorCreateV2(
+    lib.MpOrientedObjectDetectorCreate(
         ctypes.byref(ctypes_options), ctypes.byref(detector_handle)
     )
     return OrientedObjectDetector(

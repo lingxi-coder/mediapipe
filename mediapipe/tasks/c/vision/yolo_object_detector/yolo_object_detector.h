@@ -41,11 +41,6 @@ extern "C" {
 typedef struct MpYoloObjectDetectorInternal* MpYoloObjectDetectorPtr;
 typedef struct MpDetectionResult MpYoloObjectDetectorResult;
 
-// Legacy live-stream result callback used by the Create and CreateV2 APIs.
-typedef void (*MpYoloObjectDetectorLegacyResultCallback)(
-    MpStatus status, const MpYoloObjectDetectorResult* result,
-    MpImagePtr image, int64_t timestamp_ms);
-
 // Live-stream callback with caller context and an optional error message.
 // error_msg, result and image are borrowed for the duration of the call.
 // This callback runs on a task thread and must not close the detector.
@@ -130,9 +125,7 @@ struct MpTrackingOptions {
   int track_buffer;
   float match_threshold;
   bool enable_gmc;
-  // Scales BoTSORT's retention window. Read by CreateV2 and
-  // CreateWithCallback. Legacy Create always uses 30 FPS because this
-  // offset was padding in the previous public ABI.
+  // Nominal frame rate for BoTSORT retention. Zero uses 30 FPS.
   int nominal_frame_rate;
 };
 
@@ -178,10 +171,10 @@ struct MpYoloObjectDetectorOptions {
   // Result callback for live-stream mode. Must be set iff running_mode is
   // MP_RUNNING_MODE_LIVE_STREAM. Passed arguments are valid only for the
   // lifetime of the callback.
-#ifdef __cplusplus
-  typedef MpYoloObjectDetectorLegacyResultCallback result_callback_fn;
-#endif
-  MpYoloObjectDetectorLegacyResultCallback result_callback;
+  MpYoloObjectDetectorResultCallback result_callback;
+
+  // Passed to result_callback unchanged. Borrowed until Close returns.
+  void* result_callback_user_data;
 };
 
 // Creates a YoloObjectDetector from the provided `options`.
@@ -189,21 +182,6 @@ MP_EXPORT MpStatus
 MpYoloObjectDetectorCreate(struct MpYoloObjectDetectorOptions* options,
                            MpYoloObjectDetectorPtr* detector_out,
                            char** error_msg);
-
-// Creates a YoloObjectDetector and honors tracking.nominal_frame_rate. Use
-// this entry point with the current options struct; zero means 30 FPS.
-MP_EXPORT MpStatus
-MpYoloObjectDetectorCreateV2(struct MpYoloObjectDetectorOptions* options,
-                             MpYoloObjectDetectorPtr* detector_out,
-                             char** error_msg);
-
-// Creates a detector with the same option semantics as CreateV2. For live
-// streaming, pass result_callback here and leave options->result_callback
-// null. The detector borrows user_data until Close returns.
-MP_EXPORT MpStatus MpYoloObjectDetectorCreateWithCallback(
-    struct MpYoloObjectDetectorOptions* options,
-    MpYoloObjectDetectorResultCallback result_callback, void* user_data,
-    MpYoloObjectDetectorPtr* detector_out, char** error_msg);
 
 // Performs detection on a single image.
 MP_EXPORT MpStatus MpYoloObjectDetectorDetectImage(

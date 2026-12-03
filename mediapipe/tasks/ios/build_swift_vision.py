@@ -28,10 +28,21 @@ ROOT = IOS.parents[2]
 MODULE = "MediaPipeTasksVision"
 C_MODULE = "MediaPipeTasksVisionC"
 MIN_IOS = "15.0"
+PACKAGE_ARTIFACTS = ROOT / "ios-artifacts"
+# The new stroke-based InteractiveSegmenter is header-only in the public C build.
+HEADER_ONLY_TASKS = {IOS / "vision/interactive_segmenter"}
 
 
 def run(*args):
     subprocess.run(args, check=True)
+
+
+def vision_sources():
+    return sorted(
+        path for section in ("common", "core", "components", "vision")
+        for path in (IOS / section).rglob("*.swift")
+        if not HEADER_ONLY_TASKS.intersection(path.parents)
+    )
 
 
 def compile_args(temp, sources):
@@ -92,20 +103,24 @@ def build_framework(temp, c_xcframework, output, args, sources):
     with (c_xcframework / "Info.plist").open("rb") as file:
         slices = plistlib.load(file)["AvailableLibraries"]
     framework_args = []
-    for info in slices:
+    for index, info in enumerate(slices):
         if info["SupportedPlatform"] != "ios":
             continue
         variant = info.get("SupportedPlatformVariant")
         if variant not in (None, "simulator"):
             continue
         simulator = variant == "simulator"
-        directory = temp / info["LibraryIdentifier"]
+        directory = temp / f"slice-{index}"
         framework = directory / (MODULE + ".framework")
         modules = framework / "Modules" / (MODULE + ".swiftmodule")
         modules.mkdir(parents=True)
-        c_framework = c_xcframework / info["LibraryIdentifier"] / info["LibraryPath"]
+        c_framework = (c_xcframework / info["LibraryIdentifier"] / info["LibraryPath"]).resolve()
+        if not c_framework.is_relative_to(c_xcframework) or c_framework.name != f"{C_MODULE}.framework":
+            raise ValueError(f"Invalid Vision C framework slice: {c_framework}")
         binaries = []
         for arch in info["SupportedArchitectures"]:
+            if arch not in {"arm64", "x86_64"}:
+                raise ValueError(f"Unsupported iOS architecture: {arch}")
             triple = f"{arch}-apple-ios" + ("-simulator" if simulator else "")
             target = f"{arch}-apple-ios{MIN_IOS}" + ("-simulator" if simulator else "")
             binary = directory / f"{MODULE}-{arch}"
@@ -138,28 +153,42 @@ def build_framework(temp, c_xcframework, output, args, sources):
     run("xcodebuild", "-create-xcframework", *framework_args, "-output", output)
 
 
+def stage_package(temp, vision_c, args, sources):
+    staging = temp / "package"
+    staging.mkdir()
+    c_framework = staging / f"{C_MODULE}.xcframework"
+    shutil.copytree(vision_c, c_framework, symlinks=True)
+    build_framework(temp, c_framework, staging / f"{MODULE}.xcframework", args, sources)
+
+    previous = temp / "previous-package"
+    if PACKAGE_ARTIFACTS.is_dir():
+        PACKAGE_ARTIFACTS.rename(previous)
+    try:
+        staging.rename(PACKAGE_ARTIFACTS)
+    except OSError:
+        if previous.exists():
+            previous.rename(PACKAGE_ARTIFACTS)
+        raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--check", action="store_true", help="Compile Swift sources and type-check tests.")
-    mode.add_argument("--vision-c", type=Path, help="Built MediaPipeTasksVisionC.xcframework.")
-    parser.add_argument("--output", type=Path, help="Output MediaPipeTasksVision.xcframework.")
-    options = parser.parse_args()
-    if bool(options.vision_c) != bool(options.output):
-        parser.error("--vision-c and --output must be supplied together.")
-    if options.output and options.output.exists():
-        parser.error(f"Output already exists: {options.output}")
-    sources = sorted(
-        path for section in ("common", "core", "components", "vision")
-        for path in (IOS / section).rglob("*.swift")
+    mode.add_argument("--check", action="store_true", help="Compile Swift sources and type-check unit tests.")
+    mode.add_argument(
+        "--vision-c", type=Path, help="Build the dev Swift package from a local Vision C XCFramework."
     )
-    with tempfile.TemporaryDirectory(prefix="mediapipe-swift-vision-") as work:
+    options = parser.parse_args()
+    sources = vision_sources()
+    # Keep the staged package on the same filesystem as its final directory.
+    temp_parent = None if options.check else ROOT
+    with tempfile.TemporaryDirectory(prefix=".mediapipe-swift-vision-", dir=temp_parent) as work:
         temp = Path(work)
         args = compile_args(temp, sources)
         if options.check:
             check_sources(temp, args, sources)
         else:
-            build_framework(temp, options.vision_c, options.output, args, sources)
+            stage_package(temp, options.vision_c.resolve(), args, sources)
 
 
 if __name__ == "__main__":

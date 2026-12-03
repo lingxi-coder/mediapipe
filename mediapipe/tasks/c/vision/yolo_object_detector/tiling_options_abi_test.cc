@@ -64,13 +64,15 @@ static_assert(offsetof(MpYoloObjectDetectorOptions, tracking) ==
 // prefix (base_options + scalars), not just tiling's relative placement. If the
 // prefix ever changes, this fails loudly and the Python ctypes mirror
 // (incl. MpBaseOptionsC) must be updated in lockstep.
-static_assert(offsetof(MpYoloObjectDetectorOptions, tiling) == 136,
+static_assert(offsetof(MpYoloObjectDetectorOptions, tiling) == 208,
               "parent prefix size pinned for the Python ctypes mirror");
-// NOTE: these parent-layout pins (result_callback == 216, sizeof == 224) are
+// NOTE: these parent-layout pins (result_callback == 288, sizeof == 304) are
 // intentionally duplicated in the sibling tracking_options_abi_test.cc as
 // defense-in-depth; a parent reorder must update both.
-static_assert(offsetof(MpYoloObjectDetectorOptions, result_callback) == 216, "");
-static_assert(sizeof(MpYoloObjectDetectorOptions) == 224, "");
+static_assert(offsetof(MpYoloObjectDetectorOptions, result_callback) == 288, "");
+static_assert(offsetof(MpYoloObjectDetectorOptions, result_callback_user_data) == 296,
+              "callback context offset pinned for the Python ctypes mirror");
+static_assert(sizeof(MpYoloObjectDetectorOptions) == 304, "");
 
 namespace {
 

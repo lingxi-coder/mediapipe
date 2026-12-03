@@ -21,16 +21,8 @@ limitations under the License.
 
 namespace mediapipe::tasks::c::vision::oriented_object_detector {
 
-// Copies the legacy fields into the C++ TrackingOptions sub-struct. The legacy
-// conversion defaults nominal_frame_rate to 30 without reading it because that
-// field occupied padding in the previous public ABI.
+// Converts the public C tracker options to the graph's C++ options.
 void CppConvertToTrackingOptions(
-    const MpOrientedTrackingOptions& in,
-    ::mediapipe::tasks::vision::oriented_object_detector::
-        OrientedObjectDetectorOptions::TrackingOptions* out);
-
-// V2 conversion reads nominal_frame_rate; zero retains the 30 FPS default.
-void CppConvertToTrackingOptionsV2(
     const MpOrientedTrackingOptions& in,
     ::mediapipe::tasks::vision::oriented_object_detector::
         OrientedObjectDetectorOptions::TrackingOptions* out);

@@ -25,7 +25,7 @@ namespace {
 using CppTrackingOptions = ::mediapipe::tasks::vision::yolo_object_detector::
     YoloObjectDetectorOptions::TrackingOptions;
 
-TEST(TrackingOptionsConverterTest, V2CopiesAllScalarFields) {
+TEST(TrackingOptionsConverterTest, CopiesAllScalarFields) {
   MpTrackingOptions in = {};
   in.tracker_type = 2;  // BOTSORT
   in.track_high_threshold = 0.55f;
@@ -37,7 +37,7 @@ TEST(TrackingOptionsConverterTest, V2CopiesAllScalarFields) {
   in.nominal_frame_rate = 60;
 
   CppTrackingOptions out;
-  CppConvertToTrackingOptionsV2(in, &out);
+  CppConvertToTrackingOptions(in, &out);
 
   EXPECT_EQ(out.tracker_type, CppTrackingOptions::kBotsort);
   EXPECT_FLOAT_EQ(out.track_high_threshold, 0.55f);
@@ -49,23 +49,11 @@ TEST(TrackingOptionsConverterTest, V2CopiesAllScalarFields) {
   EXPECT_EQ(out.nominal_frame_rate, 60);
 }
 
-TEST(TrackingOptionsConverterTest, LegacyIgnoresNominalFrameRate) {
+TEST(TrackingOptionsConverterTest, DefaultsZeroNominalFrameRate) {
   MpTrackingOptions in = {};
-  in.tracker_type = 2;
-  in.nominal_frame_rate = 240;
-
   CppTrackingOptions out;
+
   CppConvertToTrackingOptions(in, &out);
-
-  EXPECT_EQ(out.tracker_type, CppTrackingOptions::kBotsort);
-  EXPECT_EQ(out.nominal_frame_rate, 30);
-}
-
-TEST(TrackingOptionsConverterTest, V2DefaultsZeroNominalFrameRate) {
-  MpTrackingOptions in = {};
-  CppTrackingOptions out;
-
-  CppConvertToTrackingOptionsV2(in, &out);
 
   EXPECT_EQ(out.nominal_frame_rate, 30);
 }

@@ -53,25 +53,24 @@ public final class OrientedObjectDetector {
       )
     }
 
-    let callback: MpOrientedObjectDetectorResultCallback? =
-      liveStreamContext == nil
-      ? nil
-      : {
-        VisionLiveStreamContext.receive(
-          userData: $0, status: $1, errorMessage: $2, result: $3, image: $4, timestampMs: $5)
-      }
     var detectorPtr: MpOrientedObjectDetectorPtr?
     try withExtendedLifetime(liveStreamContext) {
       try options.withCOptions { cOptionsPtr in
+        if let liveStreamContext {
+          cOptionsPtr.pointee.result_callback = {
+            VisionLiveStreamContext.receive(
+              userData: $0, status: $1, errorMessage: $2, result: $3, image: $4, timestampMs: $5)
+          }
+          cOptionsPtr.pointee.result_callback_user_data = liveStreamContext.userData
+        }
         try MpStatus.check(defaultMessage: "Failed to create OrientedObjectDetector.") { errorMsg in
-          MpOrientedObjectDetectorCreateWithCallback(
-            cOptionsPtr, callback, liveStreamContext?.userData, &detectorPtr, &errorMsg)
+          MpOrientedObjectDetectorCreate(cOptionsPtr, &detectorPtr, &errorMsg)
         }
       }
     }
     guard let detectorPtr else {
       throw TasksError.internalError(
-        "MpOrientedObjectDetectorCreateWithCallback succeeded without returning a task.")
+        "MpOrientedObjectDetectorCreate succeeded without returning a task.")
     }
     self.cDetector = detectorPtr
     self.runner = runner
