@@ -84,7 +84,7 @@ def swift_compile(target, simulator, args, *, tests=False):
         plugins = compiler.parents[1] / "lib/swift/host/plugins/testing"
         if plugins.is_dir():
             test_args.extend(["-plugin-path", plugins])
-    run("xcrun", "swiftc", "-target", target, "-sdk", sdk_path, *test_args, *args)
+    run("xcrun", "--sdk", sdk, "swiftc", "-target", target, "-sdk", sdk_path, *test_args, *args)
 
 
 def check_sources(temp, args, sources):
