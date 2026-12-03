@@ -1,0 +1,21 @@
+Apple Clang defines TARGET_OS_MAC for modern Apple platforms. Backport the
+Macintosh hunk from zlib so its old fdopen macro cannot replace the SDK declaration.
+https://github.com/madler/zlib/commit/4bd9a71f3539b5ce47f0c67ab5e01f3196dc8ef9
+
+diff --git a/opencv-4.5.3/3rdparty/zlib/zutil.h b/opencv-4.5.3/3rdparty/zlib/zutil.h
+--- a/opencv-4.5.3/3rdparty/zlib/zutil.h
++++ b/opencv-4.5.3/3rdparty/zlib/zutil.h
+@@ -133,12 +133,3 @@
+-#if defined(MACOS) || defined(TARGET_OS_MAC)
++#if defined(MACOS)
+ #  define OS_CODE  7
+-#  ifndef Z_SOLO
+-#    if defined(__MWERKS__) && __dest_os != __be_os && __dest_os != __win32_os
+-#      include <unix.h> /* for fdopen */
+-#    else
+-#      ifndef fdopen
+-#        define fdopen(fd,mode) NULL /* No fdopen() */
+-#      endif
+-#    endif
+-#  endif
+ #endif

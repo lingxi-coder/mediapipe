@@ -7,7 +7,8 @@ implementations ship in this repository.
 
 ## Build and use the package
 
-Build the native iOS XCFramework on a Mac with Xcode.
+Build the native iOS XCFramework on a Mac with Xcode and CMake 3.24.4 on `PATH`.
+OpenCV 4.5.3 uses CMake for its Xcode project. [CMake 3.24.4 release](https://github.com/Kitware/CMake/releases/tag/v3.24.4)
 
 ```sh
 bazel build --config=ios -c opt --apple_generate_dsym=false \
