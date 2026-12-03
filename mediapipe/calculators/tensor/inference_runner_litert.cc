@@ -22,6 +22,7 @@
 
 #include "absl/algorithm/container.h"   // from @com_google_absl
 #include "absl/base/nullability.h"      // from @com_google_absl
+#include "absl/cleanup/cleanup.h"       // from @com_google_absl
 #include "absl/log/absl_log.h"          // from @com_google_absl
 #include "absl/log/log.h"               // from @com_google_absl
 #include "absl/status/status.h"         // from @com_google_absl
