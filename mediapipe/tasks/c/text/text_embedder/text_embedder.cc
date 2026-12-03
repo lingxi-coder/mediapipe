@@ -18,24 +18,20 @@ limitations under the License.
 #include <memory>
 #include <utility>
 
-#include "absl/log/absl_check.h"
-#include "absl/status/status.h"
-#include "absl/status/statusor.h"
-#include "absl/strings/str_cat.h"
-#include "mediapipe/framework/port/status_macros.h"
+#include "absl/log/absl_check.h"        // from @com_google_absl
+#include "absl/status/status.h"         // from @com_google_absl
+#include "absl/status/status_macros.h"  // from @com_google_absl
+#include "absl/status/statusor.h"       // from @com_google_absl
+#include "absl/strings/str_cat.h"       // from @com_google_absl
 #include "mediapipe/tasks/c/components/containers/embedding_result.h"
 #include "mediapipe/tasks/c/components/containers/embedding_result_converter.h"
 #include "mediapipe/tasks/c/components/processors/embedder_options_converter.h"
 #include "mediapipe/tasks/c/core/base_options_converter.h"
 #include "mediapipe/tasks/c/core/mp_status.h"
 #include "mediapipe/tasks/c/core/mp_status_converter.h"
+#include "mediapipe/tasks/c/text/text_embedder/text_embedder_internal.h"
 #include "mediapipe/tasks/cc/components/containers/embedding_result.h"
 #include "mediapipe/tasks/cc/text/text_embedder/text_embedder.h"
-
-struct MpTextEmbedderInternal {
-  std::unique_ptr<::mediapipe::tasks::text::text_embedder::TextEmbedder>
-      instance;
-};
 
 namespace mediapipe::tasks::c::text::text_embedder {
 
@@ -153,12 +149,11 @@ void CppTextEmbedderCloseResult(MpTextEmbedderResult* result) {
 
 absl::Status CppTextEmbedderClose(MpTextEmbedderPtr embedder) {
   auto cpp_embedder = GetCppEmbedder(embedder);
-  auto result = cpp_embedder->Close();
-  if (!result.ok()) {
-    return result;
-  }
+  absl::Status status = cpp_embedder->Close();
+  // The embedder is freed even if it fails to close. It cannot be closed a
+  // second time, so it would be leaked otherwise.
   delete embedder;
-  return absl::OkStatus();
+  return status;
 }
 
 absl::Status CppTextEmbedderCosSimilarity(const MpEmbedding* u,

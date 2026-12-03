@@ -15,16 +15,21 @@
 // This Calculator takes an ImageFrame and scales it appropriately.
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 
-#include "absl/log/absl_check.h"
-#include "absl/log/absl_log.h"
-#include "absl/status/status.h"
-#include "absl/strings/str_cat.h"
-#include "absl/strings/substitute.h"
-#include "libyuv/scale.h"
+#include "absl/log/absl_check.h"        // from @com_google_absl
+#include "absl/log/absl_log.h"          // from @com_google_absl
+#include "absl/status/status.h"         // from @com_google_absl
+#include "absl/status/status_macros.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"       // from @com_google_absl
+#include "absl/strings/substitute.h"    // from @com_google_absl
+#include "absl/types/span.h"            // from @com_google_absl
+#include "libyuv/scale.h"               // from @libyuv
+#include "libyuv/video_common.h"        // from @libyuv
 #include "mediapipe/calculators/image/scale_image_calculator.pb.h"
 #include "mediapipe/calculators/image/scale_image_utils.h"
 #include "mediapipe/framework/calculator_framework.h"
@@ -39,7 +44,6 @@
 #include "mediapipe/framework/port/opencv_imgproc_inc.h"
 #include "mediapipe/framework/port/proto_ns.h"
 #include "mediapipe/framework/port/ret_check.h"
-#include "mediapipe/framework/port/status.h"
 #include "mediapipe/util/image_frame_util.h"
 
 namespace mediapipe {
@@ -217,6 +221,11 @@ class ScaleImageCalculator : public CalculatorBase {
   // on which this function is called is used to initialize.
   absl::Status ValidateYUVImage(CalculatorContext* cc,
                                 const YUVImage& yuv_image);
+  // Decides whether this input's YUV should be read as BT.709 or BT.601.
+  // Honors the matrix the input declares when
+  // options_.use_input_matrix_coefficients() is set, and otherwise (or when
+  // the input declares nothing usable) falls back to options_.use_bt709().
+  bool ResolveUseBt709(const YUVImage& yuv_image) const;
 
   bool has_header_;  // True if the input stream has a header.
   int input_width_;
@@ -251,9 +260,9 @@ class ScaleImageCalculator : public CalculatorBase {
 
 REGISTER_CALCULATOR(ScaleImageCalculator);
 
-ScaleImageCalculator::ScaleImageCalculator() {}
+ScaleImageCalculator::ScaleImageCalculator() = default;
 
-ScaleImageCalculator::~ScaleImageCalculator() {}
+ScaleImageCalculator::~ScaleImageCalculator() = default;
 
 absl::Status ScaleImageCalculator::InitializeFrameInfo(CalculatorContext* cc) {
   ABSL_RETURN_IF_ERROR(
@@ -555,6 +564,40 @@ absl::Status ScaleImageCalculator::ValidateYUVImage(CalculatorContext* cc,
   return absl::OkStatus();
 }
 
+bool ScaleImageCalculator::ResolveUseBt709(const YUVImage& yuv_image) const {
+  if (!options_.use_input_matrix_coefficients()) {
+    return options_.use_bt709();
+  }
+  // YUVImageToImageFrame (used when use_bt709 is true) assumes planar I420,
+  // whereas YUVImageToImageFrameFromFormat handles YV12/NV12/NV21 as BT.601.
+  if (yuv_image.fourcc() != libyuv::FOURCC_I420 &&
+      yuv_image.fourcc() != libyuv::FOURCC_ANY) {
+    return options_.use_bt709();
+  }
+  switch (yuv_image.matrix_coefficients()) {
+    case YUVImage::COLOR_MATRIX_COEFFICIENTS_BT709:
+      return true;
+    // FCC and SMPTE 240M have no dedicated conversion here, so they are
+    // converted as BT.601, the same grouping some VP9 decoders use.
+    case YUVImage::COLOR_MATRIX_COEFFICIENTS_FCC:
+    case YUVImage::COLOR_MATRIX_COEFFICIENTS_BT470BG:
+    case YUVImage::COLOR_MATRIX_COEFFICIENTS_SMPTE170M:
+    case YUVImage::COLOR_MATRIX_COEFFICIENTS_SMPTE240M:
+      return false;
+    case YUVImage::COLOR_MATRIX_COEFFICIENTS_UNSPECIFIED:
+      return options_.use_bt709();
+    default:
+      // The YUV->RGB conversion below only knows BT.601 and BT.709, so
+      // anything else (BT.2020, YCoCg, ...) cannot be honored. Keep the
+      // graph's configured assumption rather than quietly picking BT.601.
+      ABSL_LOG_FIRST_N(WARNING, 1)
+          << "ScaleImageCalculator cannot convert matrix coefficients "
+          << yuv_image.matrix_coefficients()
+          << "; falling back to use_bt709=" << options_.use_bt709();
+      return options_.use_bt709();
+  }
+}
+
 absl::Status ScaleImageCalculator::Process(CalculatorContext* cc) {
   if (cc->InputTimestamp() == Timestamp::PreStream()) {
     if (cc->Inputs().HasTag("OVERRIDE_OPTIONS")) {
@@ -589,9 +632,10 @@ absl::Status ScaleImageCalculator::Process(CalculatorContext* cc) {
       // ImageFrame immediately, before cropping and scaling. Investigate how to
       // make color space conversion more efficient when cropping or scaling is
       // also needed.
-      if (options_.use_bt709() || yuv_image->fourcc() == libyuv::FOURCC_ANY) {
+      const bool use_bt709 = ResolveUseBt709(*yuv_image);
+      if (use_bt709 || yuv_image->fourcc() == libyuv::FOURCC_ANY) {
         image_frame_util::YUVImageToImageFrame(
-            *yuv_image, &converted_image_frame, options_.use_bt709());
+            *yuv_image, &converted_image_frame, use_bt709);
       } else {
         image_frame_util::YUVImageToImageFrameFromFormat(
             *yuv_image, &converted_image_frame);
@@ -606,21 +650,27 @@ absl::Status ScaleImageCalculator::Process(CalculatorContext* cc) {
       // Scale the YUVImage and output without converting the color space.
       const int y_size = output_width_ * output_height_;
       const int uv_size = output_width_ * output_height_ / 4;
-      std::unique_ptr<uint8_t[]> yuv_data(new uint8_t[y_size + uv_size * 2]);
-      uint8_t* y = yuv_data.get();
-      uint8_t* u = y + y_size;
-      uint8_t* v = u + uv_size;
-      RET_CHECK_EQ(0, I420Scale(yuv_image->data(0), yuv_image->stride(0),
-                                yuv_image->data(1), yuv_image->stride(1),
-                                yuv_image->data(2), yuv_image->stride(2),
-                                yuv_image->width(), yuv_image->height(), y,
-                                output_width_, u, output_width_ / 2, v,
-                                output_width_ / 2, output_width_,
-                                output_height_, libyuv::kFilterBox));
-      auto output_image = std::make_unique<YUVImage>(
-          libyuv::FOURCC_I420, std::move(yuv_data), y, output_width_, u,
-          output_width_ / 2, v, output_width_ / 2, output_width_,
-          output_height_);
+      const size_t total_size = y_size + uv_size * 2;
+      std::unique_ptr<uint8_t[]> yuv_data(new uint8_t[total_size]);
+      absl::Span<uint8_t> yuv_span(yuv_data.get(), total_size);
+      absl::Span<uint8_t> y = yuv_span.subspan(0, y_size);
+      absl::Span<uint8_t> u = yuv_span.subspan(y_size, uv_size);
+      absl::Span<uint8_t> v = yuv_span.subspan(y_size + uv_size, uv_size);
+      RET_CHECK_EQ(
+          0, I420Scale(yuv_image->data(0), yuv_image->stride(0),
+                       yuv_image->data(1), yuv_image->stride(1),
+                       yuv_image->data(2), yuv_image->stride(2),
+                       yuv_image->width(), yuv_image->height(), y.data(),
+                       output_width_, u.data(), output_width_ / 2, v.data(),
+                       output_width_ / 2, output_width_, output_height_,
+                       libyuv::kFilterBox));
+      auto output_image = std::make_unique<YUVImage>();
+      output_image->Initialize(
+          libyuv::FOURCC_I420,
+          [data = std::move(yuv_data)]() mutable { data.reset(); }, y,
+          output_width_, u, output_width_ / 2, v, output_width_ / 2,
+          output_width_, output_height_);
+      output_image->set_matrix_coefficients(yuv_image->matrix_coefficients());
       cc->GetCounter("Outputs Scaled")->Increment();
       if (yuv_image->width() >= output_width_ &&
           yuv_image->height() >= output_height_) {

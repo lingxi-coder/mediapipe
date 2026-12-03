@@ -18,8 +18,10 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/log/absl_log.h"
-#include "absl/strings/str_format.h"
+#include "absl/log/absl_log.h"          // from @com_google_absl
+#include "absl/status/status.h"         // from @com_google_absl
+#include "absl/status/status_macros.h"  // from @com_google_absl
+#include "absl/strings/str_format.h"    // from @com_google_absl
 #include "mediapipe/calculators/core/clip_vector_size_calculator.pb.h"
 #include "mediapipe/calculators/core/concatenate_vector_calculator.h"
 #include "mediapipe/calculators/core/gate_calculator.pb.h"
@@ -35,7 +37,6 @@ limitations under the License.
 #include "mediapipe/framework/formats/landmark.pb.h"
 #include "mediapipe/framework/formats/rect.pb.h"
 #include "mediapipe/framework/formats/tensor.h"
-#include "mediapipe/framework/port/status_macros.h"
 #include "mediapipe/tasks/cc/common.h"
 #include "mediapipe/tasks/cc/components/utils/gate.h"
 #include "mediapipe/tasks/cc/core/model_asset_bundle_resources.h"
@@ -166,13 +167,26 @@ absl::Status SetSubTaskBaseOptions(const ModelAssetBundleResources& resources,
                         ->mutable_base_options()
                         ->mutable_model_asset(),
                     is_copy);
-    face_landmarks_detector_graph_options
-        ->mutable_face_blendshapes_graph_options()
-        ->mutable_base_options()
-        ->mutable_acceleration()
-        ->mutable_xnnpack();
-    ABSL_LOG(WARNING) << "Sets FaceBlendshapesGraph acceleration to xnnpack "
-                      << "by default.";
+    const auto& acceleration = options->base_options().acceleration();
+    if (acceleration.has_litert()) {
+      auto* litert = face_landmarks_detector_graph_options
+                         ->mutable_face_blendshapes_graph_options()
+                         ->mutable_base_options()
+                         ->mutable_acceleration()
+                         ->mutable_litert();
+      // LiteRT's CPU accelerator uses XNNPACK by default.
+      litert->mutable_cpu();
+      VLOG(1) << "Sets FaceBlendshapesGraph acceleration to litert "
+              << "CPU by default.";
+    } else {
+      face_landmarks_detector_graph_options
+          ->mutable_face_blendshapes_graph_options()
+          ->mutable_base_options()
+          ->mutable_acceleration()
+          ->mutable_xnnpack();
+      VLOG(1) << "Sets FaceBlendshapesGraph acceleration to xnnpack "
+              << "by default.";
+    }
   }
 
   return absl::OkStatus();

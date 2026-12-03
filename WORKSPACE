@@ -117,6 +117,13 @@ maven_install(
         "androidx.camera:camera-core:aar:1.0.0-beta10",
         "androidx.camera:camera-lifecycle:aar:1.0.0-beta10",
         "androidx.constraintlayout:constraintlayout:aar:1.1.3",
+        "androidx.appsearch:appsearch:aar:1.2.0-alpha02",
+        "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.1",
+        "org.jetbrains.kotlin:kotlin-stdlib:1.9.0",
+        "org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.9.0",
+        "org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.9.0",
+        "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.1",
+        "androidx.appsearch:appsearch-local-storage:aar:1.2.0-alpha02",
         "androidx.concurrent:concurrent-futures:1.0.0-alpha03",
         "androidx.core:core:aar:1.1.0-rc03",
         "androidx.exifinterface:exifinterface:aar:1.3.3",
@@ -171,7 +178,7 @@ http_archive(
 # XNNPACK
 # org_tensorflow and @litert depend on XNNPACK. If updating tensorflow
 # or LiteRT version, make sure to bump XNNPACK version as well and vice versa.
-# Bumped to match what @litert (LiteRT v2.1.6's own pinned org_tensorflow,
+# Bumped to match what @litert (LiteRT v2.3.0's own pinned org_tensorflow,
 # commit bcdab1a62e138c8f8784a7477c0be8af6dd0bd0a) expects - its
 # tflite/delegates/xnnpack code uses newer XNNPACK API (qint2/qint4,
 # xnn_define_static_constant_pad_v2) than mediapipe's org_tensorflow
@@ -243,6 +250,16 @@ http_archive(
     urls = ["https://github.com/google/pthreadpool/archive/02460584c6092e527c8b89f7df4de143d70e801f.zip"],
 )
 
+# FP16 declared before tf_workspace2() using LiteRT's BUILD file so both
+# @FP16//:FP16 (used by XNNPACK/TF) and @FP16//:fp16 (used by @ml_drift) exist.
+http_archive(
+    name = "FP16",
+    build_file = "@litert//third_party/FP16:FP16.BUILD",
+    sha256 = "d973501a40c55126b31accc2d9f08d931ec3cc190c0430309a5e341d3c0ce32a",
+    strip_prefix = "FP16-4dfe081cf6bcd15db339cf2680b9281b8451eeb3",
+    url = "https://github.com/Maratyszcza/FP16/archive/4dfe081cf6bcd15db339cf2680b9281b8451eeb3.zip",
+)
+
 # TF v2.21.0
 # org_tensorflow depends on Eigen, XNNPACK, and pybind11_protobuf, which also have explicit
 # repository definitions in this WORKSPACE. If updating the tensorflow version, make sure to check
@@ -264,6 +281,8 @@ http_archive(
         # (tensorflow/lite/build_def.bzl) where link_extra_lib is duplicated when rules_cc has
         # a version-suffixed canonical name (e.g., under single_version_override or complex dependency graphs).
         "@//third_party:org_tensorflow_combine_cc_tests_link_extra_lib.diff",
+        # Works around b/564636414
+        "@//third_party:org_tensorflow_xla_llvm_url.diff",
     ],
     sha256 = _TENSORFLOW_SHA256,
     strip_prefix = "tensorflow-%s" % _TENSORFLOW_GIT_COMMIT,
@@ -293,6 +312,8 @@ python_init_repositories(
         "3.10": "//:requirements_lock_3_10.txt",
         "3.11": "//:requirements_lock_3_11.txt",
         "3.12": "//:requirements_lock_3_12.txt",
+        "3.13": "//:requirements_lock_3_13.txt",
+        "3.14": "//:requirements_lock_3_14.txt",
     },
 )
 
@@ -308,6 +329,16 @@ load("@pypi//:requirements.bzl", "install_deps")
 
 install_deps()
 # End hermetic Python initialization
+
+# Transitive dependency of LiteRT-LM. We define this before tf_workspace2() to
+# override org_tensorflow's kissfft workspace, ensuring kissfftr is provided.
+http_archive(
+    name = "kissfft",
+    build_file = "@//third_party:kissfft.BUILD",
+    sha256 = "76c1aac87ddb7258f34b08a13f0eebf9e53afa299857568346aa5c82bcafaf1a",
+    strip_prefix = "kissfft-131.1.0",
+    urls = ["https://github.com/mborgerding/kissfft/archive/refs/tags/131.1.0.tar.gz"],
+)
 
 load("@org_tensorflow//tensorflow:workspace2.bzl", "tf_workspace2")
 
@@ -417,10 +448,13 @@ http_archive(
     patch_args = ["-p1"],
     # TODO: Fix this in AudioTools directly
     patches = ["@//third_party:com_google_audio_tools_fixes.diff"],
-    repo_mapping = {"@com_github_glog_glog": "@com_github_glog_glog_no_gflags"},
-    sha256 = "7d7227cc6bb1f8917a9c9013e8f3578ec681c49e20fe2fc38ba90965394de60c",
-    strip_prefix = "multichannel-audio-tools-bbf15de4b7cd825d650296d21917afc07e8fe18b",
-    urls = ["https://github.com/google/multichannel-audio-tools/archive/bbf15de4b7cd825d650296d21917afc07e8fe18b.tar.gz"],
+    repo_mapping = {
+        "@com_github_glog_glog": "@com_github_glog_glog_no_gflags",
+        "@pffft_archive": "@pffft",
+    },
+    sha256 = "17d2b2805bb12db446988d102dbfb3f05b27836e669901915df5ab692b4ad0e2",
+    strip_prefix = "multichannel-audio-tools-e7d26a79405983039bc84760a202b80d6ab16ca8",
+    urls = ["https://github.com/google/multichannel-audio-tools/archive/e7d26a79405983039bc84760a202b80d6ab16ca8.tar.gz"],
 )
 
 http_archive(
@@ -503,8 +537,8 @@ http_archive(
 http_archive(
     name = "opencv",
     build_file_content = all_content,
-    strip_prefix = "opencv-3.4.11",
-    urls = ["https://github.com/opencv/opencv/archive/3.4.11.tar.gz"],
+    strip_prefix = "opencv-4.10.0",
+    urls = ["https://github.com/opencv/opencv/archive/4.10.0.tar.gz"],
 )
 
 new_local_repository(
@@ -604,9 +638,9 @@ http_archive(
         # Fixes image implementation definitions and warnings in stblib header-only libraries.
         "@//third_party:stb_image_impl.diff",
     ],
-    sha256 = "13a99ad430e930907f5611325ec384168a958bf7610e63e60e2fd8e7b7379610",
-    strip_prefix = "stb-b42009b3b9d4ca35bc703f5310eedc74f584be58",
-    urls = ["https://github.com/nothings/stb/archive/b42009b3b9d4ca35bc703f5310eedc74f584be58.tar.gz"],
+    sha256 = "9a955b1b49a4410088a2e0ee2a9c057c3c907d0c1d75454144cb980aca0ba515",
+    strip_prefix = "stb-2c980bb59875b0d32144a71867fbdebb2f77cd20",
+    urls = ["https://github.com/nothings/stb/archive/2c980bb59875b0d32144a71867fbdebb2f77cd20.tar.gz"],
 )
 
 http_archive(
@@ -708,6 +742,10 @@ load("@//third_party:wasm_files.bzl", "wasm_files")
 
 wasm_files()
 
+load("@//third_party:sqlite_prebuilt_files.bzl", "sqlite_prebuilt_files")
+
+sqlite_prebuilt_files()
+
 # Eigen
 # org_tensorflow depends on Eigen. If updating tensorflow version,
 # make sure to bump Eigen version as well and vice versa.
@@ -773,8 +811,8 @@ http_archive(
 http_archive(
     name = "com_github_nlohmann_json",
     build_file = "@//third_party:nlohmann.BUILD",
-    sha256 = "6bea5877b1541d353bd77bdfbdb2696333ae5ed8f9e8cc22df657192218cad91",
-    urls = ["https://github.com/nlohmann/json/releases/download/v3.9.1/include.zip"],
+    sha256 = "b8cb0ef2dd7f57f18933997c9934bb1fa962594f701cd5a8d3c2c80541559372",
+    urls = ["https://github.com/nlohmann/json/releases/download/v3.12.0/include.zip"],
 )
 
 http_archive(
@@ -821,7 +859,7 @@ http_archive(
     url = "https://curl.haxx.se/download/curl-8.10.1.tar.gz",
 )
 
-# LiteRT v2.1.6
+# LiteRT (commit f3c8f18acbf1563e0f8f91d1d0b69f872d45202b)
 # Fetch just the source tree and let it use our already-defined workspace
 # dependencies (@org_tensorflow, @xla, etc.) to avoid collisions.
 #
@@ -847,7 +885,121 @@ http_archive(
         "@//third_party:litert_custom_ops.diff",
         "@//third_party:litert_internal_fbs_fix.diff",
     ],
-    sha256 = "f95fa96332c56b7103db7a02ab4edab845949c196a986db55bddaa70539ee45b",
-    strip_prefix = "LiteRT-2.1.6",
-    urls = ["https://github.com/google-ai-edge/LiteRT/archive/refs/tags/v2.1.6.tar.gz"],
+    sha256 = "46fdf6dd79025a8b28e68f9c1610b1d08003e32b806aed55c0bb1b01db727757",
+    strip_prefix = "LiteRT-f3c8f18acbf1563e0f8f91d1d0b69f872d45202b",
+    urls = ["https://github.com/google-ai-edge/LiteRT/archive/f3c8f18acbf1563e0f8f91d1d0b69f872d45202b.tar.gz"],
+)
+
+# SafeInt (transitive dependency of LiteRT)
+http_archive(
+    name = "SafeInt",
+    build_file = "@litert//:BUILD.SafeInt",
+    sha256 = "4bd737e5885112e796742b7b6ba7181ff346855dc22d29ed2b258de567a1de8d",
+    strip_prefix = "SafeInt-72f0745e26091af6d1186fd91426377f16688ba7",
+    url = "https://github.com/dcleblanc/SafeInt/archive/72f0745e26091af6d1186fd91426377f16688ba7.tar.gz",
+)
+
+# ML Drift (transitive dependency of LiteRT)
+_ML_DRIFT_COMMIT = "1b18771f44c0be3d972847b31a80f6dc3d6964b5"
+
+http_archive(
+    name = "ml_drift",
+    patch_cmds = [
+        # Add external/ml_drift to flatc include paths for gl_inference_context_cc_fbs.
+        "sed -i -e 's|\"-I .\",|\"-I .\", \"-I external/ml_drift\",|g' ml_drift/gl/BUILD",
+        # Avoid passing -ldl to MSVC linker on Windows in opencl_wrapper.
+        "grep -q '\"//conditions:default\": \\[\"-ldl\"\\],' ml_drift/cl/BUILD && sed -i -e 's|\"//conditions:default\": \\[\"-ldl\"\\],|\"@platforms//os:windows\": [], \"//conditions:default\": [\"-ldl\"],|g' ml_drift/cl/BUILD",
+        # Avoid int -> uint32_t narrowing conversion in VulkanInfo default member initializers on MSVC.
+        "grep -q 'uint32_t api_version.* = -1;' ml_drift/common/gpu_info.h && sed -i -e 's|uint32_t api_version\\(.*\\) = -1;|uint32_t api_version\\1 = static_cast<uint32_t>(-1);|g' ml_drift/common/gpu_info.h",
+    ],
+    repo_mapping = {
+        "@fp16": "@FP16",
+        "@com_github_google_re2": "@com_googlesource_code_re2",
+    },
+    sha256 = "0a7384901754a4ee84220561bcf5447fde4363cbc8a42c94743f183d178feb30",
+    strip_prefix = "ml-drift-" + _ML_DRIFT_COMMIT,
+    urls = [
+        "https://github.com/google-ai-edge/ml-drift/archive/" + _ML_DRIFT_COMMIT + ".tar.gz",
+    ],
+)
+
+_EGL_HEADERS_COMMIT = "db3425b8246136faccb5e2782b5694960bd6edf1"
+
+http_archive(
+    name = "egl_headers",
+    build_file = "@ml_drift//third_party/egl_headers:egl_headers.BUILD",
+    sha256 = "3d6b42b23da8030f5b29ade07d7384c5f885e713f17f04650f6cd4b8329b88e8",
+    strip_prefix = "EGL-Registry-" + _EGL_HEADERS_COMMIT + "/api",
+    urls = [
+        "https://github.com/KhronosGroup/EGL-Registry/archive/" + _EGL_HEADERS_COMMIT + ".tar.gz",
+    ],
+)
+
+_OPENGL_HEADERS_COMMIT = "1cdd228e34966dd6b95bd203e9f84faba0f371a1"
+
+http_archive(
+    name = "opengl_headers",
+    build_file = "@ml_drift//third_party/opengl_headers:opengl_headers.BUILD",
+    sha256 = "d8ac2e70b4a8173d4e30ceb726eb8b3137883d459e4666983eb1d2444483c62c",
+    strip_prefix = "OpenGL-Registry-" + _OPENGL_HEADERS_COMMIT + "/api",
+    urls = [
+        "https://github.com/KhronosGroup/OpenGL-Registry/archive/" + _OPENGL_HEADERS_COMMIT + ".tar.gz",
+    ],
+)
+
+# LiteRT-LM
+# Fetch just the source tree and let it use our already-defined workspace
+# dependencies (@org_tensorflow, @com_google_absl, @litert, etc.) to avoid collisions.
+# Also map the @sentencepiece and @nlohmann_json dependencies to
+# @com_google_sentencepiece and @com_github_nlohmann_json, which are already
+# provided by MediaPipe's WORKSPACE.
+http_archive(
+    name = "litert_lm",
+    patch_args = ["-p1"],
+    patch_tool = "patch",
+    patches = [
+        "@//third_party:litert_lm.diff",
+    ],
+    repo_mapping = {
+        "@minizip": "@zlib",
+        "@nlohmann_json": "@com_github_nlohmann_json",
+        "@sentencepiece": "@com_google_sentencepiece",
+        "@stb": "@stblib",
+    },
+    sha256 = "1930e77088bcc688720cf93c32552b9f349fe774200f4ddf5c8f793eedfaf86b",
+    strip_prefix = "LiteRT-LM-903455d18d7705e9d35c59198cb67b7d50172860",
+    urls = ["https://github.com/google-ai-edge/LiteRT-LM/archive/903455d18d7705e9d35c59198cb67b7d50172860.tar.gz"],
+)
+
+# Transitive dependency of LiteRT-LM.
+http_archive(
+    name = "miniaudio",
+    build_file = "@//third_party:miniaudio.BUILD",
+    sha256 = "bcb07bfb27e6fa94d34da73ba2d5642d4940b208ec2a660dbf4e52e6b7cd492f",
+    strip_prefix = "miniaudio-0.11.22",
+    urls = ["https://github.com/mackron/miniaudio/archive/refs/tags/0.11.22.tar.gz"],
+)
+
+# C++ token diff library (editscript.h, exported from //third_party/diff in Verible).
+http_archive(
+    name = "com_github_chipsalliance_verible",
+    build_file = "@//third_party:verible.BUILD",
+    patch_args = ["-p1"],
+    patches = ["@//third_party:verible.diff"],
+    sha256 = "fb625903e3529f9ff4d5e2865881486258475c0c88a6716e236f27b2d3fdc3d4",
+    strip_prefix = "verible-7ce5463836fdf60056f8413526f237c445ae5730/external_libs",
+    urls = ["https://github.com/chipsalliance/verible/archive/7ce5463836fdf60056f8413526f237c445ae5730.tar.gz"],
+)
+
+# Dummy local repository for litert_lm's unused transitive huggingface_tokenizer dependency
+# (disabled via --define=DISABLE_HUGGINGFACE_TOKENIZER=1 in .bazelrc).
+new_local_repository(
+    name = "tokenizers_cpp",
+    build_file_content = """
+cc_library(
+    name = "huggingface_tokenizer",
+    visibility = ["//visibility:public"],
+)
+""",
+    path = ".",
 )

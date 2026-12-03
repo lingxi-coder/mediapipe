@@ -19,7 +19,8 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 
-#include "absl/flags/flag.h"
+#include "absl/flags/flag.h"     // from @com_google_absl
+#include "absl/status/status.h"  // from @com_google_absl
 #include "mediapipe/framework/deps/file_path.h"
 #include "mediapipe/framework/formats/image.h"
 #include "mediapipe/framework/formats/image_frame.h"
@@ -40,9 +41,9 @@ limitations under the License.
 #include "mediapipe/tasks/cc/vision/image_segmenter/image_segmenter_result.h"
 #include "mediapipe/tasks/cc/vision/image_segmenter/proto/image_segmenter_graph_options.pb.h"
 #include "mediapipe/tasks/cc/vision/utils/image_utils.h"
-#include "tflite/kernels/builtin_op_kernels.h"
-#include "tflite/mutable_op_resolver.h"
-#include "tflite/test_util.h"
+#include "tflite/kernels/builtin_op_kernels.h"  // from @litert
+#include "tflite/mutable_op_resolver.h"         // from @litert
+#include "tflite/test_util.h"                   // from @litert
 
 namespace mediapipe {
 namespace tasks {
@@ -211,9 +212,8 @@ TEST_F(CreateFromOptionsTest, FailsWithSelectiveOpResolverMissingOps) {
   // TODO: Make MediaPipe InferenceCalculator report the detailed
   // interpreter errors (e.g., "Encountered unresolved custom op").
   EXPECT_EQ(segmenter_or.status().code(), absl::StatusCode::kInternal);
-  EXPECT_THAT(
-      segmenter_or.status().message(),
-      testing::HasSubstr("interpreter_builder(&interpreter) == kTfLiteOk"));
+  EXPECT_THAT(segmenter_or.status().message(),
+              HasSubstr("Failed to build TFL interpreter"));
 }
 
 TEST_F(CreateFromOptionsTest, FailsWithMissingModel) {

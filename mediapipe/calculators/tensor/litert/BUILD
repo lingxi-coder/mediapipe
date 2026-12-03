@@ -25,6 +25,7 @@ cc_library(
     hdrs = ["litert_service.h"],
     deps = [
         "//mediapipe/framework:graph_service",
+        "@com_google_absl//absl/base:core_headers",
     ],
 )
 
@@ -33,19 +34,27 @@ cc_library(
     srcs = ["litert_utils.cc"],
     hdrs = ["litert_utils.h"],
     deps = [
+        ":litert_service",
         "//mediapipe/framework:memory_manager",
         "//mediapipe/framework/formats:tensor",
         "//mediapipe/framework/port:ret_check",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
+        "@litert//litert/cc:litert_api_types",
         "@litert//litert/cc:litert_element_type",
+        "@litert//litert/cc:litert_environment_api",
+        "@litert//litert/cc:litert_environment_options",
+        "@litert//litert/cc:litert_layout",
         "@litert//litert/cc:litert_macros",
-        "@litert//litert/cc:litert_model",
+        "@litert//litert/cc:litert_model_types",
+        "@litert//litert/cc:litert_ranked_tensor_type",
         "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/cc:litert_tensor_buffer_types",
     ],
 )
 
@@ -53,16 +62,21 @@ cc_test(
     name = "litert_utils_test",
     srcs = ["litert_utils_test.cc"],
     deps = [
+        ":litert_service",
         ":litert_utils",
         "//mediapipe/framework/formats:tensor",
         "//mediapipe/framework/port:gtest_main",
-        "//mediapipe/framework/port:status",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings:string_view",
         "@litert//litert/c:litert_environment",
         "@litert//litert/c:litert_tensor_buffer",
+        "@litert//litert/c:litert_tensor_buffer_types",
         "@litert//litert/cc:litert_element_type",
+        "@litert//litert/cc:litert_environment",
         "@litert//litert/cc:litert_layout",
-        "@litert//litert/cc:litert_model",
+        "@litert//litert/cc:litert_ranked_tensor_type",
+        "@litert//litert/cc:litert_string_util",
+        "@litert//litert/cc:litert_tensor_buffer",
     ],
 )
 
@@ -72,5 +86,6 @@ cc_test(
     deps = [
         ":litert_utils",
         "//mediapipe/framework/port:gtest_main",
+        "@litert//litert/cc:litert_environment",
     ],
 )

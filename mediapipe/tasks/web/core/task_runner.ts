@@ -269,10 +269,18 @@ export abstract class TaskRunner {
    * @param options The options for the task.
    * @param loadTfliteModel Whether to load the model specified in
    *     `options.baseOptions`.
+   * @param isLiteRtLmModel Whether the model is a LiteRT LM model that should be
+   *     written as a `.litertlm` file.
+   * @param useLitert Whether to route inference through the LiteRT backend
+   *     instead of the legacy TFLite backend. This is an internal
+   *     execution-engine choice made per task, not a user-facing option:
+   *     callers still select CPU or GPU via `baseOptions.delegate`.
    */
   protected applyOptions(
     options: TaskRunnerOptions,
     loadTfliteModel = true,
+    isLiteRtLmModel = false,
+    useLitert = false,
   ): Promise<void> {
     this.assertNotClosed();
     if (loadTfliteModel) {
@@ -299,7 +307,9 @@ export abstract class TaskRunner {
         );
       }
 
-      this.setAcceleration(baseOptions);
+      this.setAcceleration(baseOptions, useLitert);
+      const modelPath = isLiteRtLmModel ? 'model.litertlm' : 'model.dat';
+
       if (baseOptions.modelAssetPath) {
         // We don't use `await` here since we want to apply most settings
         // synchronously.
@@ -317,26 +327,20 @@ export abstract class TaskRunner {
             .then((buffer) => new Uint8Array(buffer)),
         ).then((buffer) => {
           this.installGraph(() => {
-            try {
-              // Try to delete file as we cannot overwrite an existing file
-              // using our current API.
-              this.graphRunner.wasmModule.FS_unlink('/model.dat');
-            } catch {}
-            // TODO: Consider passing the model to the graph as an
-            // input side packet as this might reduce copies.
-            this.graphRunner.wasmModule.FS_createDataFile(
-              '/',
-              'model.dat',
-              buffer,
-              /* canRead= */ true,
-              /* canWrite= */ false,
-              /* canOwn= */ false,
-            );
-            this.setExternalFile('/model.dat');
+            this.writeModelBufferToFs(buffer, modelPath);
           });
         });
       } else if (baseOptions.modelAssetBuffer instanceof Uint8Array) {
-        this.setExternalFile(baseOptions.modelAssetBuffer);
+        const buffer = baseOptions.modelAssetBuffer;
+        this.installGraph(() => {
+          if (isLiteRtLmModel) {
+            // LiteRT LM only supports reading from file.
+            this.writeModelBufferToFs(buffer, modelPath);
+          } else {
+            this.setExternalFile(buffer);
+          }
+        });
+        return Promise.resolve();
       } else if (baseOptions.modelAssetBuffer) {
         const reader = baseOptions.modelAssetBuffer;
         return this.loadModelData((signal) => {
@@ -348,7 +352,13 @@ export abstract class TaskRunner {
             signal.removeEventListener('abort', cancelReader);
           });
         }).then((buffer) => {
-          this.installGraph(() => this.setExternalFile(buffer));
+          this.installGraph(() => {
+            if (isLiteRtLmModel) {
+              this.writeModelBufferToFs(buffer, modelPath);
+            } else {
+              this.setExternalFile(buffer);
+            }
+          });
         });
       }
     }
@@ -356,6 +366,27 @@ export abstract class TaskRunner {
     // If there is no model to download, we can apply the setting synchronously.
     this.installGraph();
     return Promise.resolve();
+  }
+
+  private writeModelBufferToFs(buffer: Uint8Array, modelPath: string): void {
+    try {
+      // Try to delete file as we cannot overwrite an existing file
+      // using our current API.
+      this.graphRunner.wasmModule.FS_unlink(`/${modelPath}`);
+    } catch {
+      // Ignore errors if file doesn't exist.
+    }
+    // TODO: Consider passing the model to the graph as an
+    // input side packet as this might reduce copies.
+    this.graphRunner.wasmModule.FS_createDataFile(
+      '/',
+      modelPath,
+      buffer,
+      /* canRead= */ true,
+      /* canWrite= */ false,
+      /* canOwn= */ true,
+    );
+    this.setExternalFile(`/${modelPath}`);
   }
 
   /** Appliest the current options to the MediaPipe graph. */
@@ -412,7 +443,8 @@ export abstract class TaskRunner {
   protected startProcessing(timestamp?: number): void {
     this.assertReadyForProcessing();
     if (this.logger && timestamp !== undefined) {
-      if (this.baseOptions.getAcceleration()?.hasGpu()) {
+      const acceleration = this.baseOptions.getAcceleration();
+      if (acceleration?.hasGpu() || acceleration?.getLitert()?.hasGpu()) {
         this.logger.recordGpuInputArrival(timestamp);
       } else {
         this.logger.recordCpuInputArrival(timestamp);
@@ -491,7 +523,7 @@ export abstract class TaskRunner {
   }
 
   /** Configures the `acceleration` option. */
-  private setAcceleration(options: BaseOptions) {
+  private setAcceleration(options: BaseOptions, useLitert = false) {
     let acceleration = this.baseOptions.getAcceleration();
 
     if (!acceleration) {
@@ -508,6 +540,35 @@ export abstract class TaskRunner {
           new InferenceCalculatorOptions.Delegate.TfLite(),
         );
       }
+    }
+
+    if (useLitert) {
+      // `delegate` is a oneof, so selecting LiteRT below clears whatever is
+      // set now. Read it first.
+      //
+      // A previous setOptions() call may have already selected LiteRT GPU, and
+      // this call rebuilds the delegate from scratch, so carry that forward.
+      // Otherwise setOptions({minDetectionConfidence: 0.7}) -- which passes no
+      // delegate at all -- would silently drop the task to CPU.
+      const currentLitert = acceleration.getLitert();
+      const wantsGpu =
+        acceleration.hasGpu() || currentLitert?.hasGpu() === true;
+
+      const litert = new InferenceCalculatorOptions.Delegate.LiteRt();
+      if (wantsGpu) {
+        // Deliberately GPU-only: LiteRT treats the accelerator set as an allowlist.
+        // If CPU were included, execution would silently fall back to CPU with no
+        // warning whenever GPU acceleration is missing or incomplete. Leaving CPU out
+        // forces LiteRT to fail at compilation if any op is undelegated, ensuring
+        // unsupported models are caught explicitly. Mirrors tasks/cc/core/base_options.cc.
+        //
+        // Note: The Web WASM binary does not currently link a LiteRT GPU accelerator,
+        // so LiteRT GPU requests will fail until an accelerator is provided.
+        litert.setGpu(new InferenceCalculatorOptions.Delegate.LiteRt.Gpu());
+      } else {
+        litert.setCpu(new InferenceCalculatorOptions.Delegate.LiteRt.Cpu());
+      }
+      acceleration.setLitert(litert);
     }
 
     this.baseOptions.setAcceleration(acceleration);

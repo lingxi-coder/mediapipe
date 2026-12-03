@@ -15,9 +15,10 @@ limitations under the License.
 
 #include <string>
 
-#include "absl/status/status.h"
-#include "absl/status/statusor.h"
-#include "absl/strings/string_view.h"
+#include "absl/status/status.h"         // from @com_google_absl
+#include "absl/status/status_macros.h"  // from @com_google_absl
+#include "absl/status/statusor.h"       // from @com_google_absl
+#include "absl/strings/string_view.h"   // from @com_google_absl
 #include "mediapipe/framework/api2/builder.h"
 #include "mediapipe/framework/api2/stream/split.h"
 #include "mediapipe/framework/calculator_framework.h"
@@ -26,7 +27,6 @@ limitations under the License.
 #include "mediapipe/framework/formats/landmark.pb.h"
 #include "mediapipe/framework/formats/rect.pb.h"
 #include "mediapipe/framework/port/ret_check.h"
-#include "mediapipe/framework/port/status_macros.h"
 #include "mediapipe/tasks/cc/core/model_asset_bundle_resources.h"
 #include "mediapipe/tasks/cc/core/model_resources_cache.h"
 #include "mediapipe/tasks/cc/core/model_task_graph.h"
@@ -382,11 +382,30 @@ class HolisticLandmarkerGraph : public core::ModelTaskGraph {
           holistic_options->mutable_face_landmarks_detector_graph_options(),
           kFaceLandmarksDetectorModelName, create_copy));
       if (is_face_blendshapes_requested) {
+        auto* face_blendshapes_graph_options =
+            holistic_options->mutable_face_landmarks_detector_graph_options()
+                ->mutable_face_blendshapes_graph_options();
         ABSL_RETURN_IF_ERROR(SetSubTaskBaseOptions(
             model_asset_bundle_resources, holistic_options,
-            holistic_options->mutable_face_landmarks_detector_graph_options()
-                ->mutable_face_blendshapes_graph_options(),
-            kFaceBlendshapesModelName, create_copy));
+            face_blendshapes_graph_options, kFaceBlendshapesModelName,
+            create_copy));
+        // The blendshapes model is not supported by the GPU delegate (it fails
+        // with a batch size mismatch), so always run it on CPU, consistent
+        // with FaceLandmarkerGraph: LiteRT CPU on LiteRT, XNNPACK otherwise.
+        if (holistic_options->base_options().acceleration().has_litert()) {
+          // Only drop the non-CPU accelerators, so that caller-provided CPU
+          // and general LiteRT options are kept.
+          auto* litert = face_blendshapes_graph_options->mutable_base_options()
+                             ->mutable_acceleration()
+                             ->mutable_litert();
+          litert->clear_gpu();
+          litert->clear_npu();
+          litert->mutable_cpu();
+        } else {
+          face_blendshapes_graph_options->mutable_base_options()
+              ->mutable_acceleration()
+              ->mutable_xnnpack();
+        }
       }
     }
 
@@ -394,6 +413,20 @@ class HolisticLandmarkerGraph : public core::ModelTaskGraph {
         model_asset_bundle_resources, holistic_options,
         holistic_options->mutable_pose_detector_graph_options(),
         kPoseDetectorModelName, create_copy));
+    if (holistic_options->base_options().acceleration().has_litert() &&
+        holistic_options->base_options().acceleration().litert().has_gpu()) {
+      // TODO: b/496436270 - Switch pose_detector to GPU once LiteRT GPU
+      // supports DENSIFY / sparse weights in pose_detector.tflite.
+      // Only drop the non-CPU accelerators, so that caller-provided CPU and
+      // general LiteRT options are kept.
+      auto* litert = holistic_options->mutable_pose_detector_graph_options()
+                         ->mutable_base_options()
+                         ->mutable_acceleration()
+                         ->mutable_litert();
+      litert->clear_gpu();
+      litert->clear_npu();
+      litert->mutable_cpu();
+    }
     // Forcely set num_poses to 1, because holistic landmarker sonly supports a
     // single subject for now.
     holistic_options->mutable_pose_detector_graph_options()->set_num_poses(1);

@@ -24,9 +24,9 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/status/status.h"
-#include "absl/strings/cord.h"
-#include "absl/strings/str_cat.h"
+#include "absl/status/status.h"    // from @com_google_absl
+#include "absl/strings/cord.h"     // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "mediapipe/framework/calculator_framework.h"
 #include "mediapipe/framework/port/gmock.h"
 #include "mediapipe/framework/port/gtest.h"
@@ -247,6 +247,24 @@ TEST(ModelAssetBundleResourcesTest, GetBundleManifestFailsIfNoManifest) {
                                         std::move(model_file)));
   auto manifest_or = model_bundle_resources->GetBundleManifest();
   EXPECT_EQ(manifest_or.status().code(), absl::StatusCode::kNotFound);
+}
+
+TEST(ModelAssetBundleResourcesTest, RejectsZipEntryExceedingBufferBounds) {
+  std::string bundle = LoadBinaryContent(kTestModelBundlePath);
+  const auto cd_name = bundle.rfind("dummy_hand_landmarker.task");
+  ASSERT_NE(cd_name, std::string::npos);
+  bundle.replace(22, 4, "\xff\xff\x7f\x7f", 4);
+  bundle.replace(cd_name - 22, 4, "\xff\xff\x7f\x7f", 4);
+
+  auto model_file = std::make_unique<proto::ExternalFile>();
+  model_file->set_file_content(std::move(bundle));
+  absl::Status status = ModelAssetBundleResources::Create(
+                            kTestModelBundleResourcesTag, std::move(model_file))
+                            .status();
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(status.GetPayload(kMediaPipeTasksPayload),
+              testing::Optional(absl::Cord(
+                  absl::StrCat(MediaPipeTasksStatus::kFileZipError))));
 }
 
 }  // namespace core

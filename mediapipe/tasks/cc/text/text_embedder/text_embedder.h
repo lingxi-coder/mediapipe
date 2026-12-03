@@ -20,13 +20,13 @@ limitations under the License.
 #include <optional>
 #include <string>
 
-#include "absl/status/status.h"
-#include "absl/status/statusor.h"
-#include "absl/strings/string_view.h"
+#include "absl/status/status.h"        // from @com_google_absl
+#include "absl/status/statusor.h"      // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "mediapipe/tasks/cc/components/containers/embedding_result.h"
 #include "mediapipe/tasks/cc/components/processors/embedder_options.h"
 #include "mediapipe/tasks/cc/core/base_options.h"
-#include "mediapipe/tasks/cc/core/base_task_api.h"
+#include "mediapipe/tasks/cc/core/embedding_provider.h"
 #include "mediapipe/tasks/cc/text/text_embedder/text_embedder_executor.h"
 
 namespace mediapipe::tasks::text::text_embedder {
@@ -118,13 +118,15 @@ struct TextFormatContext {
 //      to the `N` dimensions of the returned feature vector and with shape
 //      `[1 x N]`.
 //    - input process units for a SentencePieceTokenizer in model metadata.
-class TextEmbedder : core::BaseTaskApi {
+class TextEmbedder {
  public:
-  using BaseTaskApi::BaseTaskApi;
+  TextEmbedder(const TextEmbedder&) = delete;
+  TextEmbedder& operator=(const TextEmbedder&) = delete;
 
   // Creates a TextEmbedder from the provided `options`. A non-default
   // OpResolver can be specified in the BaseOptions in order to support custom
-  // Ops or specify a subset of built-in Ops.
+  // Ops or specify a subset of built-in Ops. Only the CPU delegate is
+  // supported; any other delegate returns an InvalidArgument error.
   static absl::StatusOr<std::unique_ptr<TextEmbedder>> Create(
       std::unique_ptr<TextEmbedderOptions> options);
 
@@ -145,6 +147,10 @@ class TextEmbedder : core::BaseTaskApi {
     return absl::OkStatus();
   }
 
+  // Returns an implementation of the package-neutral EmbeddingProvider
+  // interface.
+  std::unique_ptr<::mediapipe::tasks::core::EmbeddingProvider> GetProvider();
+
   // Utility function to compute cosine similarity [1] between two embeddings.
   // May return an InvalidArgumentError if e.g. the embeddings are of different
   // types (quantized vs. float), have different sizes, or have a an L2-norm of
@@ -156,6 +162,9 @@ class TextEmbedder : core::BaseTaskApi {
       const components::containers::Embedding& v);
 
  private:
+  // Use Create() to get an instance.
+  explicit TextEmbedder(std::unique_ptr<TextEmbedderExecutor> executor);
+
   std::unique_ptr<TextEmbedderExecutor> executor_;
 };
 

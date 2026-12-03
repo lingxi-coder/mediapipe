@@ -17,9 +17,24 @@ package com.google.mediapipe.tasks.text.textembedder;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
+import android.content.Context;
 import androidx.test.core.app.ApplicationProvider;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
+import com.google.common.io.ByteStreams;
 import com.google.mediapipe.framework.MediaPipeException;
+import com.google.mediapipe.tasks.core.BaseOptions;
+import com.google.mediapipe.tasks.core.Delegate;
+import com.google.mediapipe.tasks.core.EmbeddingProvider;
+import com.google.mediapipe.tasks.text.textembedder.TextEmbedder.TextEmbedderOptions;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.List;
+import org.junit.Assume;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
@@ -35,6 +50,25 @@ public class TextEmbedderTest {
   private static final double DOUBLE_DIFF_TOLERANCE = 0.05;
   private static final float FLOAT_DIFF_TOLERANCE = 0.05f;
 
+  private static File getModelFile(Context context, String filename) throws IOException {
+    File sourceFile = new File("/tmp/" + filename);
+    if (!sourceFile.exists()) {
+      sourceFile = new File("/data/local/tmp/" + filename);
+    }
+    if (!sourceFile.exists()) {
+      return null;
+    }
+
+    File cacheFile = new File(context.getCacheDir(), filename);
+    if (!cacheFile.exists() || cacheFile.length() != sourceFile.length()) {
+      try (InputStream is = new FileInputStream(sourceFile);
+          OutputStream os = new FileOutputStream(cacheFile)) {
+        ByteStreams.copy(is, os);
+      }
+    }
+    return cacheFile;
+  }
+
   @Test
   public void create_failsWithMissingModel() throws Exception {
     String nonExistentFile = "/path/to/non/existent/file";
@@ -45,6 +79,28 @@ public class TextEmbedderTest {
                 TextEmbedder.createFromFile(
                     ApplicationProvider.getApplicationContext(), nonExistentFile));
     assertThat(exception).hasMessageThat().contains(nonExistentFile);
+  }
+
+  @Test
+  public void create_failsWithNonCpuDelegate() throws Exception {
+    for (Delegate delegate : new Delegate[] {Delegate.GPU, Delegate.NPU}) {
+      TextEmbedderOptions options =
+          TextEmbedderOptions.builder()
+              .setBaseOptions(
+                  BaseOptions.builder()
+                      .setModelAssetPath(BERT_MODEL_FILE)
+                      .setDelegate(delegate)
+                      .build())
+              .build();
+      MediaPipeException exception =
+          assertThrows(
+              "delegate: " + delegate,
+              MediaPipeException.class,
+              () ->
+                  TextEmbedder.createFromOptions(
+                      ApplicationProvider.getApplicationContext(), options));
+      assertThat(exception).hasMessageThat().contains("Only CPU delegate is supported.");
+    }
   }
 
   @Test
@@ -217,5 +273,23 @@ public class TextEmbedderTest {
             result0.embeddingResult().embeddings().get(0),
             result1.embeddingResult().embeddings().get(0));
     assertThat(similarity).isWithin(DOUBLE_DIFF_TOLERANCE).of(0.52);
+  }
+
+  @Test
+  public void getProvider_embedsContentSuccessfully() throws Exception {
+    try (TextEmbedder textEmbedder =
+        TextEmbedder.createFromFile(
+            ApplicationProvider.getApplicationContext(), REGEX_MODEL_FILE)) {
+      EmbeddingProvider provider = textEmbedder.getProvider();
+      assertThat(provider).isNotNull();
+
+      List<Object> content = new ArrayList<>();
+      content.add("it's a charming and often affecting journey");
+
+      float[] embedding = provider.embedContent(content);
+      assertThat(embedding).isNotNull();
+      assertThat(embedding).hasLength(16);
+      assertThat(embedding[0]).isWithin(FLOAT_DIFF_TOLERANCE).of(0.03f);
+    }
   }
 }

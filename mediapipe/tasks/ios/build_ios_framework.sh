@@ -98,6 +98,9 @@ EOF
 function build_ios_frameworks_and_libraries {
   local TARGET_PREFIX="//mediapipe/tasks/ios"
   FULL_FRAMEWORK_TARGET="${TARGET_PREFIX}:${FRAMEWORK_NAME}_framework"
+  if [[ "$FRAMEWORK_NAME" == "MediaPipeTasksCommon" ]]; then
+    FULL_FRAMEWORK_TARGET="${TARGET_PREFIX}:MediaPipeTasksCommon_legacy_framework"
+  fi
 
   # .bazelrc sets --apple_generate_dsym=true by default which bloats the libraries to sizes of
   # the order of GBs. All iOS framework and library build commands for distribution via

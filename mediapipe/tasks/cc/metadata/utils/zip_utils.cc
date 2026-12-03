@@ -17,14 +17,14 @@ limitations under the License.
 
 #include <string>
 
-#include "absl/cleanup/cleanup.h"
-#include "absl/container/flat_hash_map.h"
-#include "absl/log/absl_log.h"
-#include "absl/status/status.h"
-#include "absl/status/statusor.h"
+#include "absl/cleanup/cleanup.h"          // from @com_google_absl
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/log/absl_log.h"             // from @com_google_absl
+#include "absl/status/status.h"            // from @com_google_absl
+#include "absl/status/status_macros.h"     // from @com_google_absl
+#include "absl/status/statusor.h"          // from @com_google_absl
 #include "contrib/minizip/ioapi.h"
 #include "contrib/minizip/unzip.h"
-#include "mediapipe/framework/port/status_macros.h"
 #include "mediapipe/tasks/cc/common.h"
 #include "mediapipe/tasks/cc/metadata/utils/zip_readonly_mem_file.h"
 
@@ -142,6 +142,13 @@ absl::Status ExtractFilesfromZipFile(
     int error = unzGoToFirstFile(zf);
     while (error == UNZ_OK) {
       ABSL_ASSIGN_OR_RETURN(auto zip_file_info, GetCurrentZipFileInfo(zf));
+      if (zip_file_info.position > buffer_size ||
+          zip_file_info.size > buffer_size - zip_file_info.position) {
+        return CreateStatusWithPayload(
+            StatusCode::kInvalidArgument,
+            "Zip archive entry extends past end of archive buffer.",
+            MediaPipeTasksStatus::kFileZipError);
+      }
       // Store result in map.
       (*files)[zip_file_info.name] = absl::string_view(
           buffer_data + zip_file_info.position, zip_file_info.size);

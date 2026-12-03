@@ -17,23 +17,28 @@
 #include <fstream>
 #include <list>
 #include <memory>
+#include <string_view>
 
-#include "absl/log/absl_check.h"
-#include "absl/log/absl_log.h"
-#include "absl/strings/substitute.h"
-#include "absl/synchronization/mutex.h"
-#include "absl/time/time.h"
+#include "absl/log/absl_check.h"         // from @com_google_absl
+#include "absl/log/absl_log.h"           // from @com_google_absl
+#include "absl/status/status.h"          // from @com_google_absl
+#include "absl/status/status_macros.h"   // from @com_google_absl
+#include "absl/strings/str_cat.h"        // from @com_google_absl
+#include "absl/strings/substitute.h"     // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
+#include "absl/time/time.h"              // from @com_google_absl
+#include "mediapipe/framework/calculator_context.h"
+#include "mediapipe/framework/packet_generator.pb.h"
 #include "mediapipe/framework/port/advanced_proto_lite_inc.h"
-#include "mediapipe/framework/port/canonical_errors.h"
 #include "mediapipe/framework/port/file_helpers.h"
 #include "mediapipe/framework/port/proto_ns.h"
 #include "mediapipe/framework/port/re2.h"
 #include "mediapipe/framework/port/ret_check.h"
-#include "mediapipe/framework/port/status.h"
 #include "mediapipe/framework/profiler/profiler_resource_util.h"
 #include "mediapipe/framework/tool/name_util.h"
 #include "mediapipe/framework/tool/tag_map.h"
 #include "mediapipe/framework/tool/validate_name.h"
+#include "mediapipe/framework/validated_graph_config.h"
 
 namespace mediapipe {
 
@@ -121,6 +126,28 @@ PacketInfo* GetPacketInfo(PacketInfoMap* map, const PacketId& packet_id) {
   return nullptr;
 }
 
+constexpr std::string_view kPacketGeneratorWrapperCalculatorName =
+    "PacketGeneratorWrapperCalculator";
+
+// Returns true if |calculator_context| belongs to an internal
+// PacketGeneratorWrapperCalculator node dynamically created for a
+// non-scheduled PacketGenerator rather than a CalculatorGraphConfig::Node.
+bool IsPacketGeneratorWrapper(const ValidatedGraphConfig* validated_graph,
+                              const CalculatorContext& calculator_context) {
+  if (validated_graph == nullptr || calculator_context.CalculatorType() !=
+                                        kPacketGeneratorWrapperCalculatorName) {
+    return false;
+  }
+  int index = calculator_context.NodeId();
+  if (index < 0 || index >= validated_graph->Config().packet_generator_size()) {
+    return false;
+  }
+  const PacketGeneratorConfig& pg_config =
+      validated_graph->Config().packet_generator(index);
+  return calculator_context.NodeName() ==
+         absl::StrCat("__pg_", index, "_", pg_config.packet_generator());
+}
+
 }  // namespace
 
 // Builds GraphProfile records from profiler timing data.
@@ -154,7 +181,7 @@ GraphProfiler::GraphProfiler()
       mediapipe::MonotonicClock::CreateSynchronizedMonotonicClock());
 }
 
-GraphProfiler::~GraphProfiler() {}
+GraphProfiler::~GraphProfiler() = default;
 
 void GraphProfiler::Initialize(
     const ValidatedGraphConfig& validated_graph_config) {
@@ -168,7 +195,7 @@ void GraphProfiler::Initialize(
   int64_t num_intervals = profiler_config_.num_histogram_intervals();
   num_intervals = num_intervals ? num_intervals : 1;
   if (IsTracerEnabled(profiler_config_)) {
-    packet_tracer_ = absl::make_unique<GraphTracer>(profiler_config_);
+    packet_tracer_ = std::make_unique<GraphTracer>(profiler_config_);
   }
   for (int node_id = 0;
        node_id < validated_graph_config.CalculatorInfos().size(); ++node_id) {
@@ -392,7 +419,7 @@ std::set<int> GraphProfiler::GetBackEdgeIds(
     }
     std::string tag;
     int index;
-    MEDIAPIPE_CHECK_OK(
+    ABSL_CHECK_OK(
         tool::ParseTagIndex(input_stream_info.tag_index(), &tag, &index))
         << absl::Substitute("Cannot parse TAG or index for the backedge \"$0\"",
                             input_stream_info.tag_index());
@@ -452,6 +479,9 @@ void GraphProfiler::SetOpenRuntime(const CalculatorContext& calculator_context,
   if (!is_profiling_) {
     return;
   }
+  if (IsPacketGeneratorWrapper(validated_graph_, calculator_context)) {
+    return;
+  }
 
   const std::string& node_name = calculator_context.NodeName();
   int64_t time_usec = end_time_usec - start_time_usec;
@@ -473,6 +503,9 @@ void GraphProfiler::SetCloseRuntime(const CalculatorContext& calculator_context,
                                     int64_t end_time_usec) {
   absl::ReaderMutexLock lock(profiler_mutex_);
   if (!is_profiling_) {
+    return;
+  }
+  if (IsPacketGeneratorWrapper(validated_graph_, calculator_context)) {
     return;
   }
   const std::string& node_name = calculator_context.NodeName();
@@ -565,6 +598,9 @@ void GraphProfiler::AddProcessSample(
   if (!is_profiling_) {
     return;
   }
+  if (IsPacketGeneratorWrapper(validated_graph_, calculator_context)) {
+    return;
+  }
 
   const std::string& node_name = calculator_context.NodeName();
   auto profile_iter = calculator_profiles_.find(node_name);
@@ -592,7 +628,7 @@ std::unique_ptr<GlProfilingHelper> GraphProfiler::CreateGlProfilingHelper() {
   if (!IsTracerEnabled(profiler_config_)) {
     return nullptr;
   }
-  return absl::make_unique<mediapipe::GlProfilingHelper>(shared_from_this());
+  return std::make_unique<mediapipe::GlProfilingHelper>(shared_from_this());
 }
 
 // A simple ZeroCopyOutputStream that writes to a std::ostream.
@@ -706,7 +742,7 @@ absl::Status GraphProfiler::CaptureProfile(
   previous_log_end_time_ = end_time;
 
   // Record the latest CalculatorProfiles.
-  Status status;
+  absl::Status status;
   std::vector<CalculatorProfile> profiles;
   status.Update(GetCalculatorProfiles(&profiles));
   for (CalculatorProfile& p : profiles) {

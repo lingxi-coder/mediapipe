@@ -16,30 +16,40 @@ limitations under the License.
 #include "mediapipe/tasks/cc/text/text_embedder/text_embedder.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
+#include <variant>
+#include <vector>
 
-#include "absl/status/status.h"
-#include "absl/status/statusor.h"
-#include "absl/strings/string_view.h"
-#include "absl/strings/substitute.h"
-#include "mediapipe/calculators/tensor/inference_calculator.pb.h"
+#include "absl/memory/memory.h"         // from @com_google_absl
+#include "absl/status/status.h"         // from @com_google_absl
+#include "absl/status/status_macros.h"  // from @com_google_absl
+#include "absl/status/statusor.h"       // from @com_google_absl
+#include "absl/strings/string_view.h"   // from @com_google_absl
+#include "absl/strings/substitute.h"    // from @com_google_absl
 #include "mediapipe/framework/api2/builder.h"
 #include "mediapipe/framework/calculator.pb.h"
-#include "mediapipe/framework/calculator_framework.h"
 #include "mediapipe/tasks/cc/components/containers/embedding_result.h"
 #include "mediapipe/tasks/cc/components/processors/embedder_options.h"
 #include "mediapipe/tasks/cc/components/processors/proto/embedder_options.pb.h"
 #include "mediapipe/tasks/cc/components/utils/cosine_similarity.h"
 #include "mediapipe/tasks/cc/core/base_options.h"
+#include "mediapipe/tasks/cc/core/embedding_provider.h"
 #include "mediapipe/tasks/cc/core/proto/base_options.pb.h"
 #include "mediapipe/tasks/cc/core/running_mode.h"
 #include "mediapipe/tasks/cc/core/task_runner.h"
 #include "mediapipe/tasks/cc/text/text_embedder/graph_text_embedder_executor.h"
+#include "mediapipe/tasks/cc/text/text_embedder/litert_lm_text_embedder_executor.h"
 #include "mediapipe/tasks/cc/text/text_embedder/proto/text_embedder_graph_options.pb.h"
 #include "mediapipe/tasks/cc/text/text_embedder/text_embedder_executor.h"
 
 namespace mediapipe::tasks::text::text_embedder {
+
+using ::mediapipe::tasks::core::EmbeddingProvider;
+using ::mediapipe::tasks::core::TaskPart;
+using ::mediapipe::tasks::core::TextPart;
+
 namespace {
 
 constexpr absl::string_view kQueryTemplate = "task: $0 | query: $1";
@@ -118,7 +128,8 @@ std::unique_ptr<proto::TextEmbedderGraphOptions>
 ConvertTextEmbedderOptionsToProto(TextEmbedderOptions* options) {
   auto options_proto = std::make_unique<proto::TextEmbedderGraphOptions>();
   auto base_options_proto = std::make_unique<tasks::core::proto::BaseOptions>(
-      tasks::core::ConvertBaseOptionsToProto(&(options->base_options)));
+      tasks::core::ConvertBaseOptionsToProto(&(options->base_options),
+                                             /*use_litert=*/true));
   options_proto->mutable_base_options()->Swap(base_options_proto.get());
   auto embedder_options_proto =
       std::make_unique<components::processors::proto::EmbedderOptions>(
@@ -132,6 +143,20 @@ ConvertTextEmbedderOptionsToProto(TextEmbedderOptions* options) {
 
 absl::StatusOr<std::unique_ptr<TextEmbedder>> TextEmbedder::Create(
     std::unique_ptr<TextEmbedderOptions> options) {
+  // Text embedding models can produce wrong embeddings on GPU without
+  // reporting an error, so only the CPU delegate is accepted for now.
+  if (options->base_options.delegate != tasks::core::BaseOptions::CPU) {
+    return absl::InvalidArgumentError("Only CPU delegate is supported.");
+  }
+
+  // See if this is LiteRT LM model, otherwise fall back to graph executor.
+  if (tasks::core::IsLiteRtLmModel(options->base_options)) {
+    ABSL_ASSIGN_OR_RETURN(
+        auto executor, LiteRtLmTextEmbedderExecutor::Create(
+                           options->base_options, options->embedder_options));
+    return absl::WrapUnique(new TextEmbedder(std::move(executor)));
+  }
+
   auto options_proto = ConvertTextEmbedderOptionsToProto(options.get());
   auto task_runner_options = core::TaskRunnerOptions{
       .config = CreateGraphConfig(std::move(options_proto)),
@@ -141,18 +166,18 @@ absl::StatusOr<std::unique_ptr<TextEmbedder>> TextEmbedder::Create(
       .host_environment = options->base_options.host_environment,
       .host_system = options->base_options.host_system,
       .host_version = options->base_options.host_version,
+      .app_id = options->base_options.app_id,
+      .app_version = options->base_options.app_version,
       .ca_bundle_path = options->base_options.ca_bundle_path,
   };
 
-  auto text_embedder = std::make_unique<TextEmbedder>(nullptr);
-  auto graph_executor_or =
-      GraphTextEmbedderExecutor::Create(std::move(task_runner_options));
-  if (!graph_executor_or.ok()) {
-    return graph_executor_or.status();
-  }
-  text_embedder->executor_ = std::move(*graph_executor_or);
-  return text_embedder;
+  ABSL_ASSIGN_OR_RETURN(auto executor, GraphTextEmbedderExecutor::Create(
+                                           std::move(task_runner_options)));
+  return absl::WrapUnique(new TextEmbedder(std::move(executor)));
 }
+
+TextEmbedder::TextEmbedder(std::unique_ptr<TextEmbedderExecutor> executor)
+    : executor_(std::move(executor)) {}
 
 TextEmbedder::~TextEmbedder() = default;
 
@@ -164,6 +189,36 @@ absl::StatusOr<TextEmbedderResult> TextEmbedder::Embed(
     absl::string_view text, const TextFormatContext& format_context) {
   std::string processed_text = GetFormattedEmbeddingText(text, format_context);
   return executor_->Embed(processed_text);
+}
+
+std::unique_ptr<::mediapipe::tasks::core::EmbeddingProvider>
+TextEmbedder::GetProvider() {
+  class TextEmbedderProvider : public EmbeddingProvider {
+   public:
+    explicit TextEmbedderProvider(TextEmbedder* embedder)
+        : embedder_(embedder) {}
+    absl::StatusOr<std::optional<std::vector<float>>> EmbedContent(
+        const std::vector<TaskPart>& content) override {
+      for (const auto& part : content) {
+        if (std::holds_alternative<TextPart>(part)) {
+          const auto& text_part = std::get<TextPart>(part);
+          auto result_or = embedder_->Embed(text_part.text);
+          if (!result_or.ok()) {
+            return result_or.status();
+          }
+          if (result_or->embeddings.empty()) {
+            return std::nullopt;
+          }
+          return result_or->embeddings[0].float_embedding;
+        }
+      }
+      return std::nullopt;
+    }
+
+   private:
+    TextEmbedder* embedder_;
+  };
+  return std::make_unique<TextEmbedderProvider>(this);
 }
 
 absl::StatusOr<double> TextEmbedder::CosineSimilarity(

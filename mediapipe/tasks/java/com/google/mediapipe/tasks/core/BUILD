@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("//mediapipe:version.bzl", "MEDIAPIPE_FULL_VERSION")
 load("//mediapipe/tasks/java/com/google/mediapipe/tasks:mediapipe_tasks_aar.bzl", "mediapipe_jni_binary", "mediapipe_tasks_core_aar")
 
 package(default_visibility = ["//visibility:public"])
@@ -33,6 +34,7 @@ mediapipe_jni_binary(
     name = "mediapipe_tasks_jni",
     deps = [
         "//mediapipe/calculators/core:flow_limiter_calculator",
+        "//mediapipe/calculators/tensor:inference_calculator_litert",
         "//mediapipe/java/com/google/mediapipe/framework/jni:mediapipe_framework_jni",
         "//mediapipe/tasks/cc/audio/audio_classifier:audio_classifier_graph",
         "//mediapipe/tasks/cc/text/text_classifier:text_classifier_graph",
@@ -51,7 +53,12 @@ mediapipe_jni_binary(
         "//mediapipe/tasks/cc/vision/yolo_object_detector:yolo_object_detector_graph",
         "//mediapipe/tasks/java/com/google/mediapipe/tasks/core/jni:base_options_utils_jni",
         "//mediapipe/tasks/java/com/google/mediapipe/tasks/core/jni:model_resources_cache_jni",
-    ],
+    ] +
+    # Prebuilt accelerators are published in the LiteRT v2.0.0 repo under
+    # litert/prebuilt/<platform>/ (e.g. android_arm64/libLiteRtClGlAccelerator.so).
+    select({
+        "//conditions:default": [],
+    }),
 )
 
 android_library(
@@ -106,7 +113,7 @@ android_library(
         "//mediapipe/tasks/cc/core/proto:acceleration_java_proto_lite",
         "//mediapipe/tasks/cc/core/proto:base_options_java_proto_lite",
         "//mediapipe/tasks/cc/core/proto:external_file_java_proto_lite",
-        "//third_party:any_java_proto",
+        "//mediapipe/tasks/java/com/google/mediapipe/tasks/components/containers:audiodata",
         "//third_party:autovalue",
         "@com_google_protobuf//:protobuf_javalite",
         "@maven//:androidx_annotation_annotation",
@@ -142,12 +149,28 @@ public final class TasksStatsLoggerFactory {
 EOF""",
 )
 
+genrule(
+    name = "tasks_version",
+    outs = ["logging/TasksVersion.java"],
+    cmd = """
+cat <<EOF > $@
+package com.google.mediapipe.tasks.core.logging;
+
+final class TasksVersion {
+  static final String MEDIAPIPE_VERSION = "%s";
+
+  private TasksVersion() {}
+}
+EOF""" % MEDIAPIPE_FULL_VERSION,
+)
+
 filegroup(
     name = "logging_java_src",
     srcs = [
         "logging/TasksStatsDummyLogger.java",
         "logging/TasksStatsLogger.java",
         "logging/TasksStatsLoggerFactory.java",
+        "logging/TasksVersion.java",
     ],
 )
 

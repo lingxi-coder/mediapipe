@@ -6,16 +6,21 @@
 #include <utility>
 #include <vector>
 
-#include "absl/log/absl_log.h"
-#include "absl/status/status.h"
-#include "absl/strings/str_format.h"
+#include "absl/log/absl_log.h"          // from @com_google_absl
+#include "absl/status/status.h"         // from @com_google_absl
+#include "absl/status/status_macros.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"       // from @com_google_absl
+#include "absl/strings/str_format.h"    // from @com_google_absl
 #include "mediapipe/framework/calculator_framework.h"
-#include "mediapipe/framework/port/status_macros.h"
+#include "mediapipe/framework/formats/image.h"
+#include "mediapipe/framework/formats/tensor.h"
+#include "mediapipe/framework/port/ret_check.h"
 #include "mediapipe/gpu/gl_calculator_helper.h"
 #include "mediapipe/gpu/gl_simple_shaders.h"
 #include "mediapipe/gpu/gpu_buffer_format.h"
 #include "mediapipe/gpu/shader_util.h"
 #include "mediapipe/tasks/cc/vision/image_segmenter/proto/segmenter_options.pb.h"
+#include "mediapipe/tasks/cc/vision/utils/image_utils.h"
 
 namespace mediapipe {
 namespace tasks {
@@ -111,7 +116,8 @@ void main() {
 
 // TODO: Consider using MRT to speed this up in the future.
 constexpr char kChannelSelectShader[] = R"glsl(
-DEFAULT_PRECISION(mediump, float)
+DEFAULT_PRECISION(highp, float)
+DEFAULT_PRECISION(highp, sampler2D)
 in vec2 sample_coordinate;
 uniform sampler2D input_texture;
 uniform vec4 channel_mask;
@@ -161,6 +167,7 @@ constexpr char kMultiChannelSelectMasks[4][15] = {
 // simply hard-code our different max comparisons.
 constexpr char kArgmaxShader[] = R"glsl(
 DEFAULT_PRECISION(highp, float)
+DEFAULT_PRECISION(highp, sampler2D)
 in vec2 sample_coordinate;
 uniform sampler2D prev_max_texture;  // prev_max_value, prev_max_arg, 0, 1
 uniform sampler2D current_chunk;

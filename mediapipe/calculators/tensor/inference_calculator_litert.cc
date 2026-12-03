@@ -13,12 +13,18 @@
 // limitations under the License.
 
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
-#include "absl/status/status.h"
-#include "absl/status/statusor.h"
-#include "absl/time/time.h"
+#include "absl/log/absl_log.h"          // from @com_google_absl
+#include "absl/status/status.h"         // from @com_google_absl
+#include "absl/status/status_macros.h"  // from @com_google_absl
+#include "absl/status/statusor.h"       // from @com_google_absl
+#include "absl/time/time.h"             // from @com_google_absl
+#include "litert/cc/litert_macros.h"    // from @litert
+#include "litert/cc/litert_options.h"   // from @litert
+#include "litert/tflite_support/op_resolver/op_resolver.h"  // from @litert
 #include "mediapipe/calculators/tensor/inference_calculator.h"
 #include "mediapipe/calculators/tensor/inference_runner.h"
 #include "mediapipe/calculators/tensor/inference_runner_litert.h"
@@ -28,10 +34,14 @@
 #include "mediapipe/framework/formats/tensor.h"
 #include "mediapipe/framework/memory_manager.h"
 #include "mediapipe/framework/memory_manager_service.h"
+#include "mediapipe/framework/port.h"
 #include "mediapipe/framework/port/ret_check.h"
-#include "mediapipe/framework/port/status_macros.h"
-#include "mediapipe/gpu/gl_calculator_helper.h"
 #include "mediapipe/util/tflite/tflite_model_loader.h"
+#include "tflite/mutable_op_resolver.h"  // from @litert
+
+#if !MEDIAPIPE_DISABLE_GPU
+#include "mediapipe/gpu/gl_calculator_helper.h"
+#endif  // !MEDIAPIPE_DISABLE_GPU
 
 #if MEDIAPIPE_METAL_ENABLED
 #include "mediapipe/gpu/MPPMetalHelper.h"
@@ -58,18 +68,38 @@ class InferenceCalculatorLiteRtImpl
       CalculatorContext* cc);
   absl::StatusOr<TfLiteDelegatePtr> CreateDelegate(CalculatorContext* cc);
 
+#if !MEDIAPIPE_DISABLE_GPU
   mediapipe::GlCalculatorHelper gpu_helper_;
+#endif  // !MEDIAPIPE_DISABLE_GPU
   std::unique_ptr<InferenceRunner> inference_runner_;
   // Enable pooling of AHWBs in Tensor instances.
   MemoryManager* memory_manager_ = nullptr;
-#if MEDIAPIPE_METAL_ENABLED
-  MPPMetalHelper* metal_helper_ = nil;
-#endif  // MEDIAPIPE_METAL_ENABLED
 };
 
 bool UseGpu(const mediapipe::InferenceCalculatorOptions& options) {
   return options.delegate().litert().has_gpu();
 }
+
+namespace {
+
+// Returns the OP_RESOLVER (or deprecated CUSTOM_OP_RESOLVER) side packet, or
+// nullptr if not connected. LiteRT needs a tflite::MutableOpResolver.
+absl::StatusOr<const tflite::MutableOpResolver*> GetOpResolver(
+    CalculatorContext* cc) {
+  if (InferenceCalculator::kSideInOpResolver(cc).IsConnected()) {
+    const auto* resolver = dynamic_cast<const tflite::MutableOpResolver*>(
+        &InferenceCalculator::kSideInOpResolver(cc).Get());
+    RET_CHECK(resolver != nullptr)
+        << "OP_RESOLVER must be a tflite::MutableOpResolver.";
+    return resolver;
+  }
+  if (InferenceCalculator::kSideInCustomOpResolver(cc).IsConnected()) {
+    return &InferenceCalculator::kSideInCustomOpResolver(cc).Get();
+  }
+  return nullptr;
+}
+
+}  // namespace
 
 absl::Status InferenceCalculatorLiteRtImpl::UpdateContract(
     CalculatorContract* cc) {
@@ -82,20 +112,37 @@ absl::Status InferenceCalculatorLiteRtImpl::UpdateContract(
   cc->UseService(kMemoryManagerService).Optional();
   cc->UseService(kLiteRtService).Optional();
   if (UseGpu(options)) {
+#if MEDIAPIPE_DISABLE_GPU
+    return absl::UnimplementedError(
+        "InferenceCalculatorLiteRt was built without GPU support. Request the "
+        "CPU accelerator instead.");
+#else
     ABSL_RETURN_IF_ERROR(mediapipe::GlCalculatorHelper::UpdateContract(cc));
+#endif  // MEDIAPIPE_DISABLE_GPU
   }
   return absl::OkStatus();
 }
 
 absl::Status InferenceCalculatorLiteRtImpl::Open(CalculatorContext* cc) {
+  const auto& options = cc->Options<mediapipe::InferenceCalculatorOptions>();
   if (cc->Service(kMemoryManagerService).IsAvailable()) {
     memory_manager_ = &cc->Service(kMemoryManagerService).GetObject();
   }
 
-  if (UseGpu(cc->Options<mediapipe::InferenceCalculatorOptions>())) {
+#if !MEDIAPIPE_DISABLE_GPU
+  if (UseGpu(options)) {
     ABSL_RETURN_IF_ERROR(gpu_helper_.Open(cc));
   }
+#endif  // !MEDIAPIPE_DISABLE_GPU
 
+  // Builds without the hook that completes a deferred creation on the first
+  // packet (open source) cannot honor defer_runner_creation and create the
+  // runner here. Internal builds return above when the option is set.
+  if (options.delegate().litert().defer_runner_creation()) {
+    ABSL_LOG(WARNING) << "defer_runner_creation is not supported in this "
+                         "build. Creating the inference runner for "
+                      << cc->NodeName() << " in Open().";
+  }
   ABSL_ASSIGN_OR_RETURN(inference_runner_, CreateInferenceRunner(cc));
   return InferenceCalculatorNodeImpl::UpdateIoMapping(
       cc, inference_runner_->GetInputOutputTensorNames());
@@ -104,17 +151,18 @@ absl::Status InferenceCalculatorLiteRtImpl::Open(CalculatorContext* cc) {
 absl::StatusOr<std::vector<Tensor>> InferenceCalculatorLiteRtImpl::Process(
     CalculatorContext* cc, const TensorSpan& tensor_span) {
   std::vector<Tensor> output_tensors;
+#if !MEDIAPIPE_DISABLE_GPU
   if (UseGpu(cc->Options<mediapipe::InferenceCalculatorOptions>())) {
     ABSL_RETURN_IF_ERROR(gpu_helper_.RunInGlContext([&]() -> absl::Status {
       ABSL_ASSIGN_OR_RETURN(output_tensors,
                             inference_runner_->Run(cc, tensor_span));
       return absl::OkStatus();
     }));
-  } else {
-    ABSL_ASSIGN_OR_RETURN(output_tensors,
-                          inference_runner_->Run(cc, tensor_span));
+    return output_tensors;
   }
-
+#endif  // !MEDIAPIPE_DISABLE_GPU
+  ABSL_ASSIGN_OR_RETURN(output_tensors,
+                        inference_runner_->Run(cc, tensor_span));
   return output_tensors;
 }
 
@@ -129,34 +177,67 @@ InferenceCalculatorLiteRtImpl::CreateInferenceRunner(CalculatorContext* cc) {
   ABSL_ASSIGN_OR_RETURN(auto model_packet, GetModelAsPacket(cc));
   auto litert = options.delegate().litert();
 
-  // If dispatch library path is not specified, try to get it from the service.
-  if (litert.has_npu() && litert.npu().dispatch_library_path().empty() &&
-      cc->Service(kLiteRtService).IsAvailable()) {
-    auto& litert_service = cc->Service(kLiteRtService).GetObject();
-    litert.mutable_npu()->set_dispatch_library_path(
-        litert_service.GetDispatchLibraryPath());
+  LiteRtSystemHandles system_handles;
+  if (cc->Service(kLiteRtService).IsAvailable()) {
+    const auto& litert_service = cc->Service(kLiteRtService).GetObject();
+    system_handles = litert_service.GetSystemHandles();
+    // If dispatch library path is not specified, try to get it from the
+    // service.
+    if (litert.has_npu() && litert.npu().dispatch_library_path().empty()) {
+      litert.mutable_npu()->set_dispatch_library_path(
+          litert_service.GetDispatchLibraryPath());
+    }
   }
 #if MEDIAPIPE_METAL_ENABLED
   void* metal_helper = nullptr;
+  MPPMetalHelper* helper = nil;
   if (UseGpu(options)) {
-    metal_helper_ = [[MPPMetalHelper alloc] initWithCalculatorContext:cc];
-    metal_helper = (__bridge void*)metal_helper_;
+    helper = [[MPPMetalHelper alloc] initWithCalculatorContext:cc];
+    metal_helper = (__bridge void*)helper;
   }
 #endif  // MEDIAPIPE_METAL_ENABLED
+
+  auto get_glcontext_fn = [&]() -> std::shared_ptr<mediapipe::GlContext> {
+#if MEDIAPIPE_DISABLE_GPU
+    return nullptr;
+#else
+    return UseGpu(options) ? gpu_helper_.GetSharedGlContext() : nullptr;
+#endif  // MEDIAPIPE_DISABLE_GPU
+  };
+
+  std::optional<litert::Options> litert_options;
+  // The OP_RESOLVER side packet replaces LiteRT's default builtin op resolver.
+  // The system LiteRT runtime is a separate binary and can't take an op
+  // resolver, so the OP_RESOLVER side packet is ignored with the system LiteRT
+  // runtime.
+  //
+  // Copies only the ops of the op resolver, not TFLite's default XNNPACK
+  // delegate, which would otherwise run on top of the LiteRT accelerators.
+  // This copy must outlive InferenceRunnerLiteRt::Create().
+  tflite::MutableOpResolver resolver_without_default_delegates;
+  if (system_handles.runtime == 0) {
+    ABSL_ASSIGN_OR_RETURN(const tflite::MutableOpResolver* op_resolver,
+                          GetOpResolver(cc));
+    if (op_resolver != nullptr) {
+      resolver_without_default_delegates.AddAll(*op_resolver);
+      LITERT_ASSIGN_OR_RETURN(litert_options, litert::Options::Create());
+      LITERT_RETURN_IF_ERROR(litert::tflite_support::SetOpResolver(
+          *litert_options, &resolver_without_default_delegates));
+    }
+  }
 
   return InferenceRunnerLiteRt::Create(
       std::move(model_packet), litert,
       options.has_input_output_config() ? &options.input_output_config()
                                         : nullptr,
-      memory_manager_,
-      UseGpu(options) ? gpu_helper_.GetSharedGlContext() : nullptr,
+      memory_manager_, get_glcontext_fn(),
 #if defined(__EMSCRIPTEN__)
       /*.webgpu_service=*/nullptr,
 #endif  // __EMSCRIPTEN__
 #if MEDIAPIPE_METAL_ENABLED
       metal_helper,
 #endif  // MEDIAPIPE_METAL_ENABLED
-      /*.litert_options=*/std::nullopt);
+      std::move(litert_options), system_handles);
 }
 
 }  // namespace api2

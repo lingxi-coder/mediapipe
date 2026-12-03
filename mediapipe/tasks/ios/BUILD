@@ -13,11 +13,13 @@
 # limitations under the License.
 
 load("@rules_cc//cc:objc_library.bzl", "objc_library")
+load("//mediapipe/framework/tool:ios.bzl", "strip_api_include_path_prefix")
+load(":ios_legacy_build_rules.bzl", legacy_static_xcframework = "mediapipe_static_xcframework")
 load(
-    "//mediapipe/framework/tool:ios.bzl",
-    "strip_api_include_path_prefix",
+    ":ios_build_rules.bzl",
+    "mediapipe_dynamic_xcframework",
+    "mediapipe_static_xcframework",
 )
-load(":ios_build_rules.bzl", "mediapipe_static_xcframework")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -25,10 +27,11 @@ licenses(["notice"])
 
 exports_files([
     "MediaPipeTasksAudio.podspec.template",
-    "MediaPipeTasksVision.podspec.template",
-    "MediaPipeTasksText.podspec.template",
     "MediaPipeTasksCommon.podspec.template",
+    "MediaPipeTasksText.podspec.template",
+    "MediaPipeTasksVision.podspec.template",
     "MediaPipeTasksCommon.swift.template",
+    "PrivacyInfo.xcprivacy.template",
     "Package.swift.template",
     "MediaPipeTasksSPMSmokeTest.swift.template",
 ])
@@ -109,10 +112,16 @@ CALCULATORS_AND_GRAPHS = [
     "//mediapipe/tasks/cc/vision/interactive_segmenter:interactive_segmenter_graph",
     "//mediapipe/tasks/cc/vision/interactive_segmenter_legacy:interactive_segmenter_legacy_graph",
     "//mediapipe/tasks/cc/vision/object_detector:object_detector_graph",
-    "//mediapipe/tasks/cc/vision/oriented_object_detector:oriented_object_detector_graph",
     "//mediapipe/tasks/cc/vision/pose_landmarker:pose_landmarker_graph",
     "//mediapipe/tasks/cc/vision/holistic_landmarker:holistic_landmarker_graph",
+    "//mediapipe/tasks/cc/vision/oriented_object_detector:oriented_object_detector_graph",
     "//mediapipe/tasks/cc/vision/yolo_object_detector:yolo_object_detector_graph",
+    # On Apple platforms this also statically links the LiteRT Metal GPU
+    # accelerator, which self-registers and must be force loaded. See
+    # //mediapipe/calculators/tensor:inference_calculator_litert.
+    "//mediapipe/calculators/tensor:inference_calculator_litert",
+    # LiteRT-LM CPU engine uses static self-registration that gets stripped unless force loaded.
+    "@litert_lm//c:engine_cpu",
 ]
 
 objc_library(
@@ -140,26 +149,6 @@ objc_library(
 MEDIAPIPE_TASKS_COMMON_DEPS = TENSORFLOW_LITE_C_DEPS + [
     ":OpenCV",
     "//mediapipe/gpu:metal_shared_resources",
-    "//mediapipe/tasks/ios/audio/audio_classifier:MPPAudioClassifier",
-    "//mediapipe/tasks/ios/text/language_detector:MPPLanguageDetector",
-    "//mediapipe/tasks/ios/text/text_classifier:MPPTextClassifier",
-    "//mediapipe/tasks/ios/text/text_embedder:MPPTextEmbedder",
-    "//mediapipe/tasks/ios/vision/face_detector:MPPFaceDetector",
-    "//mediapipe/tasks/ios/vision/face_landmarker:MPPFaceLandmarker",
-    "//mediapipe/tasks/ios/vision/gesture_recognizer:MPPGestureRecognizer",
-    "//mediapipe/tasks/ios/vision/hand_landmarker:MPPHandLandmarker",
-    "//mediapipe/tasks/ios/vision/holistic_landmarker:MPPHolisticLandmarker",
-    "//mediapipe/tasks/ios/vision/image_classifier:MPPImageClassifier",
-    "//mediapipe/tasks/ios/vision/image_embedder:MPPImageEmbedder",
-    "//mediapipe/tasks/ios/vision/image_segmenter:MPPImageSegmenter",
-    "//mediapipe/tasks/ios/vision/interactive_segmenter_legacy:MPPInteractiveSegmenterLegacy",
-    "//mediapipe/tasks/ios/vision/interactive_segmenter:MPPInteractiveSegmenter",
-    "//mediapipe/tasks/ios/vision/object_detector:MPPObjectDetector",
-    "//mediapipe/tasks/ios/vision/oriented_object_detector:MPPOrientedObjectDetector",
-    "//mediapipe/tasks/ios/vision/pose_landmarker:MPPPoseLandmarker",
-    "//mediapipe/tasks/ios/text/text_proofreader:MPPTextProofreader",
-    "//mediapipe/tasks/ios/text/text_summarizer:MPPTextSummarizer",
-    "//mediapipe/tasks/ios/vision/yolo_object_detector:MPPYoloObjectDetector",
 ]
 
 objc_library(
@@ -168,6 +157,36 @@ objc_library(
     alwayslink = 1,
 )
 
+mediapipe_static_xcframework(
+    name = "MediaPipeTaskGraphs_library",
+    bundle_name = "MediaPipeTaskGraphs_library",
+    strip_rust_metadata = True,
+    deps = [":MediaPipeTaskGraphs"],
+)
+
+# Dynamic XCFramework housing shared pure-Swift core types (`MediaPipeTasksCommon`), all C/C++
+# task implementations, and force-loaded calculator graphs so host apps, app extensions, and
+# hosted XCTest bundles load one runtime copy per process without duplicate registration crashes
+# or consumer `-all_load` linker flags.
+mediapipe_dynamic_xcframework(
+    name = "MediaPipeTasksCommon_framework",
+    bundle_id = "com.google.mediapipe.tasks.common",
+    bundle_name = "MediaPipeTasksCommon",
+    exported_symbols_lists = [":MediaPipeTasksCommon.exported_symbols"],
+    # `-x` strips non-global local symbols (~17 MiB per slice in `__LINKEDIT`) because
+    # `rules_apple` and Xcode's `Embed Frameworks` phase do not strip dynamic frameworks.
+    linkopts = [
+        "-dead_strip",
+        "-x",
+        "-headerpad_max_install_names",
+        "-lsqlite3",
+    ],
+    deps = MEDIAPIPE_TASKS_COMMON_DEPS + [
+        ":MediaPipeTaskGraphs",
+    ],
+)
+
+# Objective-C targets used by the fork's CocoaPods distribution.
 strip_api_include_path_prefix(
     name = "strip_api_include_path",
     hdr_labels = [
@@ -203,12 +222,6 @@ strip_api_include_path_prefix(
         "//mediapipe/tasks/ios/text/language_detector:sources/MPPLanguageDetector.h",
         "//mediapipe/tasks/ios/text/language_detector:sources/MPPLanguageDetectorOptions.h",
         "//mediapipe/tasks/ios/text/language_detector:sources/MPPLanguageDetectorResult.h",
-        "//mediapipe/tasks/ios/text/text_proofreader:sources/MPPTextProofreader.h",
-        "//mediapipe/tasks/ios/text/text_proofreader:sources/MPPTextProofreaderOptions.h",
-        "//mediapipe/tasks/ios/text/text_proofreader:sources/MPPTextProofreaderResult.h",
-        "//mediapipe/tasks/ios/text/text_summarizer:sources/MPPTextSummarizer.h",
-        "//mediapipe/tasks/ios/text/text_summarizer:sources/MPPTextSummarizerOptions.h",
-        "//mediapipe/tasks/ios/text/text_summarizer:sources/MPPTextSummarizerResult.h",
         "//mediapipe/tasks/ios/vision/core:sources/MPPRunningMode.h",
         "//mediapipe/tasks/ios/vision/core:sources/MPPImage.h",
         "//mediapipe/tasks/ios/vision/core:sources/MPPMask.h",
@@ -239,9 +252,6 @@ strip_api_include_path_prefix(
         "//mediapipe/tasks/ios/vision/interactive_segmenter_legacy:sources/MPPInteractiveSegmenterLegacy.h",
         "//mediapipe/tasks/ios/vision/interactive_segmenter_legacy:sources/MPPInteractiveSegmenterLegacyOptions.h",
         "//mediapipe/tasks/ios/vision/interactive_segmenter_legacy:sources/MPPInteractiveSegmenterLegacyResult.h",
-        "//mediapipe/tasks/ios/vision/interactive_segmenter:sources/MPPInteractiveSegmenter.h",
-        "//mediapipe/tasks/ios/vision/interactive_segmenter:sources/MPPInteractiveSegmenterOptions.h",
-        "//mediapipe/tasks/ios/vision/interactive_segmenter:sources/MPPStroke.h",
         "//mediapipe/tasks/ios/vision/object_detector:sources/MPPObjectDetector.h",
         "//mediapipe/tasks/ios/vision/object_detector:sources/MPPObjectDetectorOptions.h",
         "//mediapipe/tasks/ios/vision/object_detector:sources/MPPObjectDetectorResult.h",
@@ -256,7 +266,7 @@ strip_api_include_path_prefix(
     ],
 )
 
-mediapipe_static_xcframework(
+legacy_static_xcframework(
     name = "MediaPipeTasksAudio_framework",
     bundle_format = "framework",
     bundle_id = "com.google.mediapipe.tasks.audio",
@@ -283,7 +293,7 @@ mediapipe_static_xcframework(
     ],
 )
 
-mediapipe_static_xcframework(
+legacy_static_xcframework(
     name = "MediaPipeTasksText_framework",
     bundle_format = "framework",
     bundle_id = "com.google.mediapipe.tasks.text",
@@ -302,12 +312,6 @@ mediapipe_static_xcframework(
         ":MPPTextClassifier.h",
         ":MPPTextClassifierOptions.h",
         ":MPPTextClassifierResult.h",
-        ":MPPTextProofreader.h",
-        ":MPPTextProofreaderOptions.h",
-        ":MPPTextProofreaderResult.h",
-        ":MPPTextSummarizer.h",
-        ":MPPTextSummarizerOptions.h",
-        ":MPPTextSummarizerResult.h",
         ":MPPTextEmbedder.h",
         ":MPPTextEmbedderOptions.h",
         ":MPPTextEmbedderResult.h",
@@ -317,7 +321,7 @@ mediapipe_static_xcframework(
     ],
 )
 
-mediapipe_static_xcframework(
+legacy_static_xcframework(
     name = "MediaPipeTasksVision_framework",
     bundle_format = "framework",
     bundle_id = "com.google.mediapipe.tasks.vision",
@@ -360,9 +364,6 @@ mediapipe_static_xcframework(
         ":MPPInteractiveSegmenterLegacy.h",
         ":MPPInteractiveSegmenterLegacyOptions.h",
         ":MPPInteractiveSegmenterLegacyResult.h",
-        ":MPPInteractiveSegmenter.h",
-        ":MPPInteractiveSegmenterOptions.h",
-        ":MPPStroke.h",
         ":MPPHandLandmarker.h",
         ":MPPHandLandmarkerOptions.h",
         ":MPPHandLandmarkerResult.h",
@@ -386,14 +387,8 @@ mediapipe_static_xcframework(
     ],
 )
 
-mediapipe_static_xcframework(
-    name = "MediaPipeTaskGraphs_library",
-    bundle_name = "MediaPipeTaskGraphs_library",
-    deps = [":MediaPipeTaskGraphs"],
-)
-
-mediapipe_static_xcframework(
-    name = "MediaPipeTasksCommon_framework",
+legacy_static_xcframework(
+    name = "MediaPipeTasksCommon_legacy_framework",
     avoid_deps = CALCULATORS_AND_GRAPHS,
     bundle_format = "framework",
     bundle_id = "com.google.mediapipe.tasks.common",
@@ -405,5 +400,23 @@ mediapipe_static_xcframework(
     # `xcframeworks`. Including them with task graphs causes duplicate symbols
     # when installed alongside the respective frameworks since task graphs are
     # built as static libraries and force loaded.
-    deps = MEDIAPIPE_TASKS_COMMON_DEPS,
+    deps = MEDIAPIPE_TASKS_COMMON_DEPS + [
+        "//mediapipe/tasks/ios/audio/audio_classifier:MPPAudioClassifier",
+        "//mediapipe/tasks/ios/text/language_detector:MPPLanguageDetector",
+        "//mediapipe/tasks/ios/text/text_classifier:MPPTextClassifier",
+        "//mediapipe/tasks/ios/text/text_embedder:MPPTextEmbedder",
+        "//mediapipe/tasks/ios/vision/face_detector:MPPFaceDetector",
+        "//mediapipe/tasks/ios/vision/face_landmarker:MPPFaceLandmarker",
+        "//mediapipe/tasks/ios/vision/gesture_recognizer:MPPGestureRecognizer",
+        "//mediapipe/tasks/ios/vision/hand_landmarker:MPPHandLandmarker",
+        "//mediapipe/tasks/ios/vision/holistic_landmarker:MPPHolisticLandmarker",
+        "//mediapipe/tasks/ios/vision/image_classifier:MPPImageClassifier",
+        "//mediapipe/tasks/ios/vision/image_embedder:MPPImageEmbedder",
+        "//mediapipe/tasks/ios/vision/image_segmenter:MPPImageSegmenter",
+        "//mediapipe/tasks/ios/vision/interactive_segmenter_legacy:MPPInteractiveSegmenterLegacy",
+        "//mediapipe/tasks/ios/vision/object_detector:MPPObjectDetector",
+        "//mediapipe/tasks/ios/vision/oriented_object_detector:MPPOrientedObjectDetector",
+        "//mediapipe/tasks/ios/vision/pose_landmarker:MPPPoseLandmarker",
+        "//mediapipe/tasks/ios/vision/yolo_object_detector:MPPYoloObjectDetector",
+    ],
 )
