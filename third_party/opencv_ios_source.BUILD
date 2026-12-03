@@ -1,6 +1,7 @@
 # Description:
 #   OpenCV xcframework for video/image processing on iOS.
 
+load("@//mediapipe/framework/tool:ios.bzl", "MPP_TASK_MINIMUM_OS_VERSION")
 load(
     "@//third_party:opencv_ios_source.bzl",
     "select_headers",
@@ -35,6 +36,7 @@ genrule(
         "$(location opencv-4.5.3/platforms/apple/build_xcframework.py) \
         --iphonesimulator_archs arm64,x86_64 \
         --iphoneos_archs arm64 \
+        --iphoneos_deployment_target %s \
         --without dnn \
         --without ml \
         --without stitching \
@@ -48,7 +50,7 @@ genrule(
         --disable-bitcode \
         --disable-swift \
         --build_only_specified_archs \
-        --out $(@D)",
+        --out $(@D)" % MPP_TASK_MINIMUM_OS_VERSION,
         "cd $(@D)",
         "zip --symlinks -r opencv2.xcframework.zip opencv2.xcframework",
     ]),
