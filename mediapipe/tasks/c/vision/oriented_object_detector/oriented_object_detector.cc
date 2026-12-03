@@ -30,6 +30,7 @@ limitations under the License.
 #include "mediapipe/tasks/c/core/base_options_converter.h"
 #include "mediapipe/tasks/c/core/mp_status.h"
 #include "mediapipe/tasks/c/core/mp_status_converter.h"
+#include "mediapipe/tasks/c/core/result_callback.h"
 #include "mediapipe/tasks/c/vision/core/image.h"
 #include "mediapipe/tasks/c/vision/core/image_frame_util.h"
 #include "mediapipe/tasks/c/vision/core/image_processing_options.h"
@@ -58,6 +59,7 @@ using ::mediapipe::tasks::c::components::containers::
 using ::mediapipe::tasks::c::components::containers::
     CppConvertToOrientedDetectionResult;
 using ::mediapipe::tasks::c::core::CppConvertToBaseOptions;
+using ::mediapipe::tasks::c::core::ResultCallback;
 using ::mediapipe::tasks::c::core::ToMpStatus;
 using ::mediapipe::tasks::c::vision::core::CppConvertToImageProcessingOptions;
 using ::mediapipe::tasks::vision::core::RunningMode;
@@ -107,7 +109,9 @@ void CppConvertToDetectorOptions(const MpOrientedObjectDetectorOptions& in,
 absl::Status CppOrientedObjectDetectorCreate(
     const MpOrientedObjectDetectorOptions& options,
     bool use_tracking_options_v2,
-    MpOrientedObjectDetectorPtr* detector_out) {
+    MpOrientedObjectDetectorPtr* detector_out,
+    MpOrientedObjectDetectorResultCallback result_callback = nullptr,
+    void* user_data = nullptr) {
   auto cpp_options = std::make_unique<ObbNs::OrientedObjectDetectorOptions>();
   CppConvertToBaseOptions(options.base_options, &cpp_options->base_options);
   CppConvertToDetectorOptions(options, use_tracking_options_v2,
@@ -115,24 +119,35 @@ absl::Status CppOrientedObjectDetectorCreate(
   cpp_options->running_mode = static_cast<RunningMode>(options.running_mode);
 
   if (cpp_options->running_mode == RunningMode::LIVE_STREAM) {
-    if (options.result_callback == nullptr) {
+    const auto legacy_callback = options.result_callback;
+    if (legacy_callback == nullptr && result_callback == nullptr) {
       return absl::InvalidArgumentError(
           "Provided null pointer to callback function.");
     }
-    MpOrientedObjectDetectorOptions::result_callback_fn result_callback =
-        options.result_callback;
     cpp_options->result_callback =
-        [result_callback](absl::StatusOr<CppObbResult> cpp_result,
-                          const Image& image, int64_t timestamp) {
+        [legacy_callback, result_callback, user_data](
+            absl::StatusOr<CppObbResult> cpp_result, const Image& image,
+            int64_t timestamp) {
           MpImageInternal mp_image({.image = image});
           if (!cpp_result.ok()) {
-            result_callback(ToMpStatus(cpp_result.status()), nullptr, &mp_image,
-                            timestamp);
+            if (result_callback) {
+              ResultCallback(result_callback, user_data)
+                  .InvokeWithError(cpp_result.status(), &mp_image,
+                                   timestamp);
+            } else {
+              legacy_callback(ToMpStatus(cpp_result.status()), nullptr,
+                              &mp_image, timestamp);
+            }
             return;
           }
           MpOrientedObjectDetectorResult result;
           CppConvertToOrientedDetectionResult(*cpp_result, &result);
-          result_callback(kMpOk, &result, &mp_image, timestamp);
+          if (result_callback) {
+            ResultCallback(result_callback, user_data)
+                .InvokeWithResult(&result, &mp_image, timestamp);
+          } else {
+            legacy_callback(kMpOk, &result, &mp_image, timestamp);
+          }
           CppCloseOrientedDetectionResult(&result);
         };
   }
@@ -233,6 +248,17 @@ MpStatus MpOrientedObjectDetectorCreateV2(
   absl::Status status = mediapipe::tasks::c::vision::oriented_object_detector::
       CppOrientedObjectDetectorCreate(
           *options, /*use_tracking_options_v2=*/true, detector_out);
+  return mediapipe::tasks::c::core::HandleStatus(status, error_msg);
+}
+
+MpStatus MpOrientedObjectDetectorCreateWithCallback(
+    struct MpOrientedObjectDetectorOptions* options,
+    MpOrientedObjectDetectorResultCallback result_callback, void* user_data,
+    MpOrientedObjectDetectorPtr* detector_out, char** error_msg) {
+  absl::Status status = mediapipe::tasks::c::vision::oriented_object_detector::
+      CppOrientedObjectDetectorCreate(
+          *options, /*use_tracking_options_v2=*/true, detector_out,
+          result_callback, user_data);
   return mediapipe::tasks::c::core::HandleStatus(status, error_msg);
 }
 

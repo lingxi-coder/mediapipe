@@ -11,10 +11,12 @@ VERS_1.0 {
     MpInteractiveSegmenter*;
     MpInteractiveSegmenterLegacy*;
     MpObjectDetector*;
+    MpOrientedObjectDetector*;
     MpPoseLandmarker*;
     MpRemoveLoggingCallback;
     MpSetLoggingCallback;
     MpStringList*;
+    MpYoloObjectDetector*;
   local:
     *;
 };

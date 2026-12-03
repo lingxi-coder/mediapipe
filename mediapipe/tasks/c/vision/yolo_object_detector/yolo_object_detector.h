@@ -16,7 +16,8 @@ limitations under the License.
 #ifndef MEDIAPIPE_TASKS_C_VISION_YOLO_OBJECT_DETECTOR_YOLO_OBJECT_DETECTOR_H_
 #define MEDIAPIPE_TASKS_C_VISION_YOLO_OBJECT_DETECTOR_YOLO_OBJECT_DETECTOR_H_
 
-#include <cstdint>
+#include <stdbool.h>
+#include <stdint.h>
 
 #include "mediapipe/tasks/c/components/containers/detection_result.h"
 #include "mediapipe/tasks/c/core/base_options.h"
@@ -38,7 +39,20 @@ extern "C" {
 #endif
 
 typedef struct MpYoloObjectDetectorInternal* MpYoloObjectDetectorPtr;
-typedef MpDetectionResult MpYoloObjectDetectorResult;
+typedef struct MpDetectionResult MpYoloObjectDetectorResult;
+
+// Legacy live-stream result callback used by the Create and CreateV2 APIs.
+typedef void (*MpYoloObjectDetectorLegacyResultCallback)(
+    MpStatus status, const MpYoloObjectDetectorResult* result,
+    MpImagePtr image, int64_t timestamp_ms);
+
+// Live-stream callback with caller context and an optional error message.
+// error_msg, result and image are borrowed for the duration of the call.
+// This callback runs on a task thread and must not close the detector.
+typedef void (*MpYoloObjectDetectorResultCallback)(
+    void* user_data, MpStatus status, const char* error_msg,
+    const MpYoloObjectDetectorResult* result, MpImagePtr image,
+    int64_t timestamp_ms);
 
 // The options for configuring a MediaPipe YOLO object detector task.
 //
@@ -116,9 +130,9 @@ struct MpTrackingOptions {
   int track_buffer;
   float match_threshold;
   bool enable_gmc;
-  // Nominal input frame rate used to scale BoTSORT's retention window. Read
-  // only by MpYoloObjectDetectorCreateV2; the legacy Create always uses 30 FPS
-  // because this offset was padding in the previous public ABI.
+  // Scales BoTSORT's retention window. Read by CreateV2 and
+  // CreateWithCallback. Legacy Create always uses 30 FPS because this
+  // offset was padding in the previous public ABI.
   int nominal_frame_rate;
 };
 
@@ -126,7 +140,7 @@ struct MpYoloObjectDetectorOptions {
   struct MpBaseOptions base_options;
 
   // The running mode of the task. Default to the image mode.
-  MpRunningMode running_mode;
+  enum MpRunningMode running_mode;
 
   // Locale for display names in TFLite metadata, if any. Defaults to English.
   const char* display_names_locale;
@@ -164,11 +178,10 @@ struct MpYoloObjectDetectorOptions {
   // Result callback for live-stream mode. Must be set iff running_mode is
   // MP_RUNNING_MODE_LIVE_STREAM. Passed arguments are valid only for the
   // lifetime of the callback.
-  typedef void (*result_callback_fn)(MpStatus status,
-                                     const MpYoloObjectDetectorResult* result,
-                                     const MpImagePtr image,
-                                     int64_t timestamp_ms);
-  result_callback_fn result_callback;
+#ifdef __cplusplus
+  typedef MpYoloObjectDetectorLegacyResultCallback result_callback_fn;
+#endif
+  MpYoloObjectDetectorLegacyResultCallback result_callback;
 };
 
 // Creates a YoloObjectDetector from the provided `options`.
@@ -183,6 +196,14 @@ MP_EXPORT MpStatus
 MpYoloObjectDetectorCreateV2(struct MpYoloObjectDetectorOptions* options,
                              MpYoloObjectDetectorPtr* detector_out,
                              char** error_msg);
+
+// Creates a detector with the same option semantics as CreateV2. For live
+// streaming, pass result_callback here and leave options->result_callback
+// null. The detector borrows user_data until Close returns.
+MP_EXPORT MpStatus MpYoloObjectDetectorCreateWithCallback(
+    struct MpYoloObjectDetectorOptions* options,
+    MpYoloObjectDetectorResultCallback result_callback, void* user_data,
+    MpYoloObjectDetectorPtr* detector_out, char** error_msg);
 
 // Performs detection on a single image.
 MP_EXPORT MpStatus MpYoloObjectDetectorDetectImage(

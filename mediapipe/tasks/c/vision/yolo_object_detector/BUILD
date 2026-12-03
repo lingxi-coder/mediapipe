@@ -29,6 +29,7 @@ YOLO_OBJECT_DETECTOR_DEPS = [
     "//mediapipe/tasks/c/core:common",
     "//mediapipe/tasks/c/core:mp_status",
     "//mediapipe/tasks/c/core:mp_status_converter",
+    "//mediapipe/tasks/c/core:result_callback",
     "//mediapipe/tasks/c/vision/core:image",
     "//mediapipe/tasks/c/vision/core:image_frame_util",
     "//mediapipe/tasks/c/vision/core:image_processing_options",
@@ -134,7 +135,10 @@ cc_library(
         "tracking_options_converter.h",
         "yolo_object_detector.h",
     ],
-    visibility = ["//mediapipe/tasks/c:__subpackages__"],
+    visibility = [
+        "//mediapipe/tasks/c:__subpackages__",
+        "//mediapipe/tasks/ios:__pkg__",
+    ],
     deps = YOLO_OBJECT_DETECTOR_DEPS,
     alwayslink = 1,
 )

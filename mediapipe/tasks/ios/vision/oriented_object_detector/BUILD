@@ -1,4 +1,4 @@
-# Copyright 2026 The MediaPipe Authors.
+# Copyright 2023 The MediaPipe Authors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,59 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_cc//cc:objc_library.bzl", "objc_library")
-
 package(default_visibility = ["//mediapipe/tasks:internal"])
 
 licenses(["notice"])
-
-exports_files(glob(["sources/*.h"]))
-
-objc_library(
-    name = "MPPOrientedObjectDetectorResult",
-    srcs = ["sources/MPPOrientedObjectDetectorResult.m"],
-    hdrs = ["sources/MPPOrientedObjectDetectorResult.h"],
-    deps = [
-        "//mediapipe/tasks/ios/components/containers:MPPOrientedDetection",
-        "//mediapipe/tasks/ios/core:MPPTaskResult",
-        "//third_party/apple_frameworks:Foundation",
-    ],
-)
-
-objc_library(
-    name = "MPPOrientedObjectDetectorOptions",
-    srcs = ["sources/MPPOrientedObjectDetectorOptions.m"],
-    hdrs = ["sources/MPPOrientedObjectDetectorOptions.h"],
-    deps = [
-        ":MPPOrientedObjectDetectorResult",
-        "//mediapipe/tasks/ios/core:MPPTaskOptions",
-        "//mediapipe/tasks/ios/vision/core:MPPRunningMode",
-        "//third_party/apple_frameworks:Foundation",
-    ],
-)
-
-objc_library(
-    name = "MPPOrientedObjectDetector",
-    srcs = ["sources/MPPOrientedObjectDetector.mm"],
-    hdrs = ["sources/MPPOrientedObjectDetector.h"],
-    copts = [
-        "-ObjC++",
-        "-std=c++20",
-        "-Xclang=-fno-cxx-modules",
-        "-x objective-c++",
-    ],
-    deps = [
-        ":MPPOrientedObjectDetectorOptions",
-        ":MPPOrientedObjectDetectorResult",
-        "//mediapipe/tasks/cc/vision/oriented_object_detector:oriented_object_detector_graph",
-        "//mediapipe/tasks/ios/common/utils:MPPCommonUtils",
-        "//mediapipe/tasks/ios/common/utils:NSStringHelpers",
-        "//mediapipe/tasks/ios/core:MPPTaskInfo",
-        "//mediapipe/tasks/ios/vision/core:MPPImage",
-        "//mediapipe/tasks/ios/vision/core:MPPVisionPacketCreator",
-        "//mediapipe/tasks/ios/vision/core:MPPVisionTaskRunner",
-        "//mediapipe/tasks/ios/vision/oriented_object_detector/utils:MPPOrientedObjectDetectorOptionsHelpers",
-        "//mediapipe/tasks/ios/vision/oriented_object_detector/utils:MPPOrientedObjectDetectorResultHelpers",
-        "//third_party/apple_frameworks:Foundation",
-    ],
-)

@@ -16,7 +16,8 @@ limitations under the License.
 #ifndef MEDIAPIPE_TASKS_C_VISION_ORIENTED_OBJECT_DETECTOR_ORIENTED_OBJECT_DETECTOR_H_
 #define MEDIAPIPE_TASKS_C_VISION_ORIENTED_OBJECT_DETECTOR_ORIENTED_OBJECT_DETECTOR_H_
 
-#include <cstdint>
+#include <stdbool.h>
+#include <stdint.h>
 
 #include "mediapipe/tasks/c/components/containers/oriented_detection_result.h"
 #include "mediapipe/tasks/c/core/base_options.h"
@@ -38,7 +39,20 @@ extern "C" {
 #endif
 
 typedef struct MpOrientedObjectDetectorInternal* MpOrientedObjectDetectorPtr;
-typedef MpOrientedDetectionResult MpOrientedObjectDetectorResult;
+typedef struct MpOrientedDetectionResult MpOrientedObjectDetectorResult;
+
+// Legacy live-stream result callback used by the Create and CreateV2 APIs.
+typedef void (*MpOrientedObjectDetectorLegacyResultCallback)(
+    MpStatus status, const MpOrientedObjectDetectorResult* result,
+    MpImagePtr image, int64_t timestamp_ms);
+
+// Live-stream callback with caller context and an optional error message.
+// error_msg, result and image are borrowed for the duration of the call.
+// This callback runs on a task thread and must not close the detector.
+typedef void (*MpOrientedObjectDetectorResultCallback)(
+    void* user_data, MpStatus status, const char* error_msg,
+    const MpOrientedObjectDetectorResult* result, MpImagePtr image,
+    int64_t timestamp_ms);
 
 // A frame-normalized tile given by its CENTER point and size. Mirrors
 // OrientedObjectDetectorOptions::TilingOptions::TileRect. Named MpOrientedTileRect
@@ -94,16 +108,16 @@ struct MpOrientedTrackingOptions {
   int track_buffer;
   float match_threshold;
   bool enable_gmc;
-  // Nominal input frame rate used to scale BoTSORT's retention window. Read
-  // only by MpOrientedObjectDetectorCreateV2; the legacy Create always uses 30
-  // FPS because this offset was padding in the previous public ABI.
+  // Scales BoTSORT's retention window. Read by CreateV2 and
+  // CreateWithCallback. Legacy Create always uses 30 FPS because this
+  // offset was padding in the previous public ABI.
   int nominal_frame_rate;
 };
 
 // Options for configuring a MediaPipe oriented (OBB) object detector task.
 struct MpOrientedObjectDetectorOptions {
   struct MpBaseOptions base_options;
-  MpRunningMode running_mode;
+  enum MpRunningMode running_mode;
 
   // Locale for display names in TFLite metadata, if any. Defaults to English.
   const char* display_names_locale;
@@ -145,10 +159,10 @@ struct MpOrientedObjectDetectorOptions {
   // Result callback for live-stream mode. Must be set iff running_mode is
   // MP_RUNNING_MODE_LIVE_STREAM. The arguments passed to the callback are valid
   // only for the duration of the callback invocation.
-  typedef void (*result_callback_fn)(
-      MpStatus status, const MpOrientedObjectDetectorResult* result,
-      const MpImagePtr image, int64_t timestamp_ms);
-  result_callback_fn result_callback;
+#ifdef __cplusplus
+  typedef MpOrientedObjectDetectorLegacyResultCallback result_callback_fn;
+#endif
+  MpOrientedObjectDetectorLegacyResultCallback result_callback;
 };
 
 // Creates an OrientedObjectDetector from the provided `options`.
@@ -160,6 +174,14 @@ MP_EXPORT MpStatus MpOrientedObjectDetectorCreate(
 // Use this entry point with the current options struct; zero means 30 FPS.
 MP_EXPORT MpStatus MpOrientedObjectDetectorCreateV2(
     struct MpOrientedObjectDetectorOptions* options,
+    MpOrientedObjectDetectorPtr* detector_out, char** error_msg);
+
+// Creates a detector with the same option semantics as CreateV2. For live
+// streaming, pass result_callback here and leave options->result_callback
+// null. The detector borrows user_data until Close returns.
+MP_EXPORT MpStatus MpOrientedObjectDetectorCreateWithCallback(
+    struct MpOrientedObjectDetectorOptions* options,
+    MpOrientedObjectDetectorResultCallback result_callback, void* user_data,
     MpOrientedObjectDetectorPtr* detector_out, char** error_msg);
 
 // Performs oriented detection on a single image.
