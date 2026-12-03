@@ -43,7 +43,7 @@ frameworks. The bundled synthetic TFLite models exercise image inference, video
 timestamps, and live-stream results through the C API.
 
 ```sh
-xcodebuild test -scheme MediaPipeTasksVision \
+xcodebuild test -scheme MediaPipeTasks \
   -destination 'platform=iOS Simulator,id=SIMULATOR_UDID'
 ```
 
