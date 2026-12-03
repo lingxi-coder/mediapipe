@@ -616,10 +616,7 @@ http_archive(
 # MediaPipe iOS Task Libraries to be supported on arm64(M1) Macs. An
 # `opencv.xcframework` archive has not been released and it is recommended to
 # build the same from source using a script provided in OpenCV 4.5.0 upwards.
-# OpenCV is fixed to version to 4.5.3 since swift support can only be disabled
-# from 4.5.3 upwards. This is needed to avoid errors when the library is linked
-# in Xcode. Swift support will be added in when the final binary MediaPipe iOS
-# Task libraries are built.
+# MediaPipe's iOS Task libraries link the native C++ OpenCV build.
 http_archive(
     name = "ios_opencv_source",
     build_file = "@//third_party:opencv_ios_source.BUILD",

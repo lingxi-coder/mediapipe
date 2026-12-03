@@ -22,12 +22,8 @@ exports_files(["LICENSE"])
 # We also specify the simulator and device architectures we are building for.
 # Currently we only support iOS arm64 (M1 Macs) and x86_64(Intel Macs) simulators
 # and arm64 iOS devices.
-# Bitcode and Swift support. Swift support will be added in when the final binary
-# for MediaPipe iOS Task libraries are built. Shipping with OPENCV built with
-# Swift support throws linker errors when the MediaPipe framework is used from
-# an iOS project.
-# When building on M1 Macs, cmake version cannot be higher than 3.24.0. This is
-# is mentioned in an open issue in the opencv github repo.
+# MediaPipe links the native C++ library and supplies its own task bindings.
+# Use CMake 3.24 for the OpenCV Xcode build.
 genrule(
     name = "build_opencv_xcframework",
     srcs = glob(["opencv-4.5.3/**"]),
@@ -46,9 +42,9 @@ genrule(
         --without flann \
         --without highgui \
         --without videoio \
+        --without objc \
         --disable PROTOBUF \
         --disable-bitcode \
-        --disable-swift \
         --build_only_specified_archs \
         --out $(@D)" % MPP_TASK_MINIMUM_OS_VERSION,
         "cd $(@D)",

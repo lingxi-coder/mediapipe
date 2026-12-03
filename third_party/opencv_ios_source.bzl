@@ -51,7 +51,7 @@ select_headers = rule(
 # The symlinks are created according to the structure stipulated by apple xcframeworks
 # do that they can be correctly consumed by `apple_static_xcframework_import` rule.
 def _opencv2_directory_symlinks(ctx, platforms):
-    basenames = ["Resources", "Headers", "Modules", "Versions/Current"]
+    basenames = ["Resources", "Headers", "Versions/Current"]
     symlinks = []
 
     for platform in platforms:
