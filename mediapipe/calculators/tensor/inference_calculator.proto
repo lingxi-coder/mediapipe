@@ -553,6 +553,11 @@ message InferenceCalculatorOptions {
         // An existing writable directory for LiteRT's compiled model cache.
         // LiteRT validates entries against the model and backend configuration.
         optional string compiler_cache_dir = 6;
+
+        // When using sequential_fallback, use this precompiled model for the
+        // NPU attempt. GPU and CPU use the calculator's regular model. Both
+        // models must accept the same inputs in the same order.
+        optional string precompiled_model_path = 7;
       }
       optional Npu npu = 10;
 
@@ -584,6 +589,12 @@ message InferenceCalculatorOptions {
       // Share compatible GPU inputs and publish CPU-readable NPU output
       // storage directly for synchronous inference.
       optional bool zero_copy_npu_io = 14 [default = false];
+
+      // Try the configured accelerators one at a time in NPU, GPU, CPU order.
+      // Advance to the next accelerator on initialization or invocation
+      // failure. The node keeps the successful runner for subsequent frames.
+      // This mode requires stateless inference without feedback tensors.
+      optional bool sequential_fallback = 15 [default = false];
     }
 
     oneof delegate {

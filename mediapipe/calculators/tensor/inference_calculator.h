@@ -292,6 +292,23 @@ class InferenceCalculatorNodeImpl : public NodeImpl<Intf, Impl> {
     return io_mapper_->UpdateIoMap(GetInputOutputConfig(cc), tensor_names);
   }
 
+  // Looks up InputOutputConfig from side-packet or options. Returns an
+  // empty map in case of missing configuration.
+  static mediapipe::InferenceCalculatorOptions::InputOutputConfig
+  GetInputOutputConfig(CalculatorContext* cc) {
+    if (InferenceCalculator::kSideInIoMap(cc).IsConnected()) {
+      return *InferenceCalculator::kSideInIoMap(cc)
+                  .As<mediapipe::InferenceCalculatorOptions::
+                          InputOutputConfig>();
+    }
+    const auto& options = cc->Options<mediapipe::InferenceCalculatorOptions>();
+    if (options.has_input_output_config()) {
+      return options.input_output_config();
+    }
+    // In case of missing configuration, return empty config.
+    return mediapipe::InferenceCalculatorOptions::InputOutputConfig();
+  }
+
   // Process call providing TensorSpan input.
   virtual absl::StatusOr<std::vector<Tensor>> Process(
       CalculatorContext* cc, const TensorSpan& tensor_span) = 0;
@@ -328,23 +345,6 @@ class InferenceCalculatorNodeImpl : public NodeImpl<Intf, Impl> {
       }
     }
     return absl::OkStatus();
-  }
-
-  // Looks up InputOutputConfig from side-packet or options. Returns an
-  // empty map in case of missing configuration.
-  static mediapipe::InferenceCalculatorOptions::InputOutputConfig
-  GetInputOutputConfig(CalculatorContext* cc) {
-    if (InferenceCalculator::kSideInIoMap(cc).IsConnected()) {
-      return *InferenceCalculator::kSideInIoMap(cc)
-                  .As<mediapipe::InferenceCalculatorOptions::
-                          InputOutputConfig>();
-    }
-    const auto& options = cc->Options<mediapipe::InferenceCalculatorOptions>();
-    if (options.has_input_output_config()) {
-      return options.input_output_config();
-    }
-    // In case of missing configuration, return empty config.
-    return mediapipe::InferenceCalculatorOptions::InputOutputConfig();
   }
 
   std::unique_ptr<InferenceIoMapper> io_mapper_;

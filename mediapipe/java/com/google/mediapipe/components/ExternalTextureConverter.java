@@ -381,12 +381,20 @@ public class ExternalTextureConverter implements TextureFrameProducer {
       @Override
       public void release(GlSyncToken syncToken) {
         super.release(syncToken);
-        handler.post(RenderThread.this::renderPendingExternalFrame);
+        onReleased();
       }
 
       @Override
       public void release() {
         super.release();
+        onReleased();
+      }
+
+      private void onReleased() {
+        if (Build.VERSION.SDK_INT >= 29 && Trace.isEnabled()) {
+          Trace.beginSection("DG OES release " + getTimestamp());
+          Trace.endSection();
+        }
         handler.post(RenderThread.this::renderPendingExternalFrame);
       }
     }

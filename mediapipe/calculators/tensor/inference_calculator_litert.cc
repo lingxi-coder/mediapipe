@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <deque>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -50,6 +51,8 @@
 namespace mediapipe {
 namespace api2 {
 
+using LiteRtOptions = InferenceCalculatorOptions::Delegate::LiteRt;
+
 // Inference calculator backend for LiteRt API.
 // Note: The model has to be provided as a MP resource.
 class InferenceCalculatorLiteRtImpl
@@ -64,21 +67,24 @@ class InferenceCalculatorLiteRtImpl
  private:
   absl::StatusOr<std::vector<Tensor>> Process(
       CalculatorContext* cc, const TensorSpan& tensor_span) override;
+  absl::StatusOr<std::vector<Tensor>> RunInference(
+      CalculatorContext* cc, const TensorSpan& tensor_span);
+  absl::Status OpenNextBackend(CalculatorContext* cc);
+  absl::Status OpenRunner(CalculatorContext* cc, LiteRtOptions options);
   absl::StatusOr<std::unique_ptr<InferenceRunner>> CreateInferenceRunner(
-      CalculatorContext* cc);
-  absl::StatusOr<TfLiteDelegatePtr> CreateDelegate(CalculatorContext* cc);
+      CalculatorContext* cc, LiteRtOptions options);
 
 #if !MEDIAPIPE_DISABLE_GPU
   mediapipe::GlCalculatorHelper gpu_helper_;
 #endif  // !MEDIAPIPE_DISABLE_GPU
   std::unique_ptr<InferenceRunner> inference_runner_;
+  std::deque<LiteRtOptions> pending_backends_;
+  const char* selected_backend_ = nullptr;
+  bool reported_backend_ = false;
+  bool use_gpu_ = false;
   // Enable pooling of AHWBs in Tensor instances.
   MemoryManager* memory_manager_ = nullptr;
 };
-
-bool UseGpu(const mediapipe::InferenceCalculatorOptions& options) {
-  return options.delegate().litert().has_gpu();
-}
 
 namespace {
 
@@ -111,48 +117,136 @@ absl::Status InferenceCalculatorLiteRtImpl::UpdateContract(
 
   cc->UseService(kMemoryManagerService).Optional();
   cc->UseService(kLiteRtService).Optional();
-  if (UseGpu(options)) {
+  const auto& litert = options.delegate().litert();
+  if (litert.has_gpu()) {
 #if MEDIAPIPE_DISABLE_GPU
-    return absl::UnimplementedError(
-        "InferenceCalculatorLiteRt was built without GPU support. Request the "
-        "CPU accelerator instead.");
+    if (!litert.sequential_fallback()) {
+      return absl::UnimplementedError(
+          "InferenceCalculatorLiteRt was built without GPU support. Request "
+          "the CPU accelerator instead.");
+    }
 #else
-    ABSL_RETURN_IF_ERROR(mediapipe::GlCalculatorHelper::UpdateContract(cc));
+    ABSL_RETURN_IF_ERROR(mediapipe::GlCalculatorHelper::UpdateContract(
+        cc, /*request_gpu_as_optional=*/litert.sequential_fallback()));
 #endif  // MEDIAPIPE_DISABLE_GPU
   }
   return absl::OkStatus();
 }
 
 absl::Status InferenceCalculatorLiteRtImpl::Open(CalculatorContext* cc) {
-  const auto& options = cc->Options<mediapipe::InferenceCalculatorOptions>();
+  const auto& options =
+      cc->Options<InferenceCalculatorOptions>().delegate().litert();
   if (cc->Service(kMemoryManagerService).IsAvailable()) {
     memory_manager_ = &cc->Service(kMemoryManagerService).GetObject();
   }
 
-#if !MEDIAPIPE_DISABLE_GPU
-  if (UseGpu(options)) {
-    ABSL_RETURN_IF_ERROR(gpu_helper_.Open(cc));
-  }
-#endif  // !MEDIAPIPE_DISABLE_GPU
-
   // Builds without the hook that completes a deferred creation on the first
   // packet (open source) cannot honor defer_runner_creation and create the
   // runner here. Internal builds return above when the option is set.
-  if (options.delegate().litert().defer_runner_creation()) {
+  if (options.defer_runner_creation()) {
     ABSL_LOG(WARNING) << "defer_runner_creation is not supported in this "
                          "build. Creating the inference runner for "
                       << cc->NodeName() << " in Open().";
   }
-  ABSL_ASSIGN_OR_RETURN(inference_runner_, CreateInferenceRunner(cc));
-  return InferenceCalculatorNodeImpl::UpdateIoMapping(
-      cc, inference_runner_->GetInputOutputTensorNames());
+  if (!options.sequential_fallback()) {
+    return OpenRunner(cc, options);
+  }
+
+  const auto io_config = GetInputOutputConfig(cc);
+  RET_CHECK(io_config.feedback_tensor_links().empty())
+      << "Sequential accelerator fallback requires stateless inference.";
+  // A retry receives the same input span after the current runner's remap.
+  RET_CHECK(!options.npu().has_precompiled_model_path() ||
+            !io_config.has_input_tensor_names_map())
+      << "Sequential fallback with a precompiled model requires positional "
+         "input tensors.";
+  auto common_options = options;
+  common_options.clear_npu();
+  common_options.clear_gpu();
+  common_options.clear_cpu();
+  common_options.clear_webnn();
+  if (options.has_npu()) {
+    *pending_backends_.emplace_back(common_options).mutable_npu() =
+        options.npu();
+  }
+  if (options.has_gpu()) {
+    *pending_backends_.emplace_back(common_options).mutable_gpu() =
+        options.gpu();
+  }
+  if (options.has_cpu()) {
+    *pending_backends_.emplace_back(common_options).mutable_cpu() =
+        options.cpu();
+  }
+  return OpenNextBackend(cc);
+}
+
+absl::Status InferenceCalculatorLiteRtImpl::OpenRunner(CalculatorContext* cc,
+                                                       LiteRtOptions options) {
+  use_gpu_ = options.has_gpu();
+  auto initialize = [&]() -> absl::Status {
+    ABSL_ASSIGN_OR_RETURN(auto runner,
+                          CreateInferenceRunner(cc, std::move(options)));
+    ABSL_RETURN_IF_ERROR(
+        UpdateIoMapping(cc, runner->GetInputOutputTensorNames()));
+    inference_runner_ = std::move(runner);
+    return absl::OkStatus();
+  };
+  if (use_gpu_) {
+#if MEDIAPIPE_DISABLE_GPU
+    return absl::UnimplementedError("LiteRT GPU support is disabled");
+#else
+    ABSL_RETURN_IF_ERROR(gpu_helper_.Open(cc));
+    if (options.sequential_fallback()) {
+      return gpu_helper_.RunInGlContext(initialize);
+    }
+#endif  // MEDIAPIPE_DISABLE_GPU
+  }
+  return initialize();
+}
+
+absl::Status InferenceCalculatorLiteRtImpl::OpenNextBackend(
+    CalculatorContext* cc) {
+  absl::Status error = absl::InvalidArgumentError("No accelerator specified");
+  while (!pending_backends_.empty()) {
+    auto options = std::move(pending_backends_.front());
+    pending_backends_.pop_front();
+    const char* name = options.has_npu()   ? "NPU"
+                       : options.has_gpu() ? "GPU"
+                                           : "CPU";
+    error = OpenRunner(cc, std::move(options));
+    if (error.ok()) {
+      selected_backend_ = name;
+      reported_backend_ = false;
+      break;
+    }
+    ABSL_LOG(WARNING) << "LiteRT " << name
+                      << " initialization failed: " << error;
+  }
+  return error;
 }
 
 absl::StatusOr<std::vector<Tensor>> InferenceCalculatorLiteRtImpl::Process(
     CalculatorContext* cc, const TensorSpan& tensor_span) {
+  auto result = RunInference(cc, tensor_span);
+  while (!result.ok() && !pending_backends_.empty()) {
+    ABSL_LOG(WARNING) << "LiteRT " << selected_backend_
+                      << " inference failed: " << result.status();
+    inference_runner_.reset();
+    ABSL_RETURN_IF_ERROR(OpenNextBackend(cc));
+    result = RunInference(cc, tensor_span);
+  }
+  if (result.ok() && selected_backend_ != nullptr && !reported_backend_) {
+    ABSL_LOG(INFO) << "LiteRT inference backend: " << selected_backend_;
+    reported_backend_ = true;
+  }
+  return result;
+}
+
+absl::StatusOr<std::vector<Tensor>> InferenceCalculatorLiteRtImpl::RunInference(
+    CalculatorContext* cc, const TensorSpan& tensor_span) {
   std::vector<Tensor> output_tensors;
 #if !MEDIAPIPE_DISABLE_GPU
-  if (UseGpu(cc->Options<mediapipe::InferenceCalculatorOptions>())) {
+  if (use_gpu_) {
     ABSL_RETURN_IF_ERROR(gpu_helper_.RunInGlContext([&]() -> absl::Status {
       ABSL_ASSIGN_OR_RETURN(output_tensors,
                             inference_runner_->Run(cc, tensor_span));
@@ -167,15 +261,23 @@ absl::StatusOr<std::vector<Tensor>> InferenceCalculatorLiteRtImpl::Process(
 }
 
 absl::Status InferenceCalculatorLiteRtImpl::Close(CalculatorContext* cc) {
-  inference_runner_ = nullptr;
+  inference_runner_.reset();
+  pending_backends_.clear();
+  selected_backend_ = nullptr;
   return absl::OkStatus();
 }
 
 absl::StatusOr<std::unique_ptr<InferenceRunner>>
-InferenceCalculatorLiteRtImpl::CreateInferenceRunner(CalculatorContext* cc) {
+InferenceCalculatorLiteRtImpl::CreateInferenceRunner(CalculatorContext* cc,
+                                                     LiteRtOptions litert) {
   const auto& options = cc->Options<mediapipe::InferenceCalculatorOptions>();
-  ABSL_ASSIGN_OR_RETURN(auto model_packet, GetModelAsPacket(cc));
-  auto litert = options.delegate().litert();
+  ABSL_ASSIGN_OR_RETURN(
+      auto model_packet,
+      litert.sequential_fallback() && litert.npu().has_precompiled_model_path()
+          ? TfLiteModelLoader::LoadFromPath(
+                cc->GetResources(), litert.npu().precompiled_model_path(),
+                options.try_mmap_model())
+          : GetModelAsPacket(cc));
 
   LiteRtSystemHandles system_handles;
   if (cc->Service(kLiteRtService).IsAvailable()) {
@@ -191,7 +293,7 @@ InferenceCalculatorLiteRtImpl::CreateInferenceRunner(CalculatorContext* cc) {
 #if MEDIAPIPE_METAL_ENABLED
   void* metal_helper = nullptr;
   MPPMetalHelper* helper = nil;
-  if (UseGpu(options)) {
+  if (use_gpu_) {
     helper = [[MPPMetalHelper alloc] initWithCalculatorContext:cc];
     metal_helper = (__bridge void*)helper;
   }
@@ -201,7 +303,7 @@ InferenceCalculatorLiteRtImpl::CreateInferenceRunner(CalculatorContext* cc) {
 #if MEDIAPIPE_DISABLE_GPU
     return nullptr;
 #else
-    return UseGpu(options) ? gpu_helper_.GetSharedGlContext() : nullptr;
+    return use_gpu_ ? gpu_helper_.GetSharedGlContext() : nullptr;
 #endif  // MEDIAPIPE_DISABLE_GPU
   };
 

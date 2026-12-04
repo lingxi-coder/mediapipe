@@ -405,17 +405,18 @@ absl::StatusOr<litert::Environment> InitializeLiteRtEnvironment(
     }
   }
 
-  // By default, creating a LiteRT environment registers every accelerator it
-  // can find. When only the CPU accelerator requested, register just the CPU
-  // accelerator.
+  // Auto-registration otherwise tries every accelerator it can find.
+  // Sequential fallback opens a separate environment for each attempt.
   bool cpu_only = options.has_cpu() && !options.has_gpu() && !options.has_npu();
 #if defined(__EMSCRIPTEN__)
   cpu_only = cpu_only && !options.has_webnn();
 #endif  // __EMSCRIPTEN__
-  if (cpu_only) {
+  if (cpu_only || options.sequential_fallback()) {
+    ABSL_ASSIGN_OR_RETURN(const auto accelerators,
+                          GetLiteRtHwAccelerators(options));
     environment_options.push_back(litert::EnvironmentOptions::Option{
         /*.tag=*/litert::EnvironmentOptions::Tag::kAutoRegisterAccelerators,
-        /*.value=*/static_cast<int64_t>(litert::HwAccelerators::kCpu),
+        /*.value=*/static_cast<int64_t>(accelerators.value),
     });
   }
 
@@ -1203,6 +1204,10 @@ InferenceRunnerLiteRt::CreateGlInputTensorBufferFromMpTensor(
     const Tensor& mp_input_tensor, const litert::RankedTensorType& tensor_type,
     std::vector<InferenceRunnerLiteRt::MpTensorReadView>&
         mp_input_tensor_views) {
+  const bool has_existing_ssbo = mp_input_tensor.ready_as_opengl_buffer() &&
+                                 !mp_input_tensor.ready_as_ahwb();
+  AndroidTraceSection bind(has_existing_ssbo ? "DG LiteRT bind existing GL input"
+                                            : nullptr);
   auto input_tensor_view = mp_input_tensor.GetOpenGlBufferReadView();
   LITERT_ASSIGN_OR_RETURN(
       auto litert_buffer,
