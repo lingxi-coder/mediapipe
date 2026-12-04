@@ -11,6 +11,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -36,6 +38,16 @@ std::unique_ptr<std::vector<Tensor>> MakeTensor(
   auto v = std::make_unique<std::vector<Tensor>>();
   v->push_back(std::move(tensor));
   return v;
+}
+
+std::unique_ptr<std::vector<Tensor>> MakeBestClassTensors(
+    const Tensor::Shape& box_shape, const std::vector<float>& boxes,
+    const Tensor::Shape& class_shape, const std::vector<int32_t>& labels) {
+  auto tensors = MakeTensor(box_shape, boxes);
+  Tensor& classes = tensors->emplace_back(Tensor::ElementType::kInt32, class_shape);
+  auto write = classes.GetCpuWriteView();
+  std::copy(labels.begin(), labels.end(), write.buffer<int32_t>());
+  return tensors;
 }
 
 TEST(YoloTensorsToDetectionsCalculatorTest, ChannelsFirstSingleClass) {
@@ -186,6 +198,100 @@ TEST(YoloTensorsToDetectionsCalculatorTest, BatchNativeTwoRows) {
   EXPECT_EQ(batch[1].size(), 0);    // empty row still present
 }
 
+TEST(YoloTensorsToDetectionsCalculatorTest, BestClassMatchesRawBatchWithTopK) {
+  const auto config = ParseTextProtoOrDie<CalculatorGraphConfig::Node>(R"pb(
+    calculator: "YoloTensorsToDetectionsCalculator"
+    input_stream: "TENSORS:tensors"
+    output_stream: "DETECTIONS:detections"
+    options {
+      [mediapipe.YoloTensorsToDetectionsCalculatorOptions.ext] {
+        layout: CHANNELS_FIRST
+        num_classes: 3
+        accept_best_class: true
+        conf_threshold: 0.25
+        max_detections_before_nms: 2
+      }
+    }
+  )pb");
+
+  CalculatorRunner raw(config);
+  raw.MutableInputs()->Tag("TENSORS").packets.push_back(
+      Adopt(MakeTensor(Tensor::Shape{2, 7, 3},
+                       {0.2f, 0.5f, 0.8f, 0.5f, 0.5f, 0.5f,
+                        0.1f, 0.2f, 0.3f, 0.3f, 0.2f, 0.1f,
+                        0.25f, 0.1f, 0.8f, 0.25f, 0.1f, 0.2f,
+                        0.1f, 0.9f, 0.8f,
+                        0.3f, 0.6f, 0.9f, 0.4f, 0.5f, 0.6f,
+                        0.1f, 0.1f, 0.1f, 0.2f, 0.2f, 0.2f,
+                        0.1f, 0.25f, 0.0f, 0.1f, 0.25f, 0.2f,
+                        0.0f, 0.1f, 0.0f})
+                .release())
+          .At(Timestamp(0)));
+
+  CalculatorRunner compact(config);
+  compact.MutableInputs()->Tag("TENSORS").packets.push_back(
+      Adopt(MakeBestClassTensors(
+                Tensor::Shape{2, 5, 3},
+                {0.2f, 0.5f, 0.8f, 0.5f, 0.5f, 0.5f,
+                 0.1f, 0.2f, 0.3f, 0.3f, 0.2f, 0.1f, 0.25f, 0.9f, 0.8f,
+                 0.3f, 0.6f, 0.9f, 0.4f, 0.5f, 0.6f,
+                 0.1f, 0.1f, 0.1f, 0.2f, 0.2f, 0.2f, 0.1f, 0.25f, 0.2f},
+                Tensor::Shape{2, 3}, {0, 2, 0, 0, 0, 1})
+                .release())
+          .At(Timestamp(0)));
+
+  MP_ASSERT_OK(raw.Run());
+  MP_ASSERT_OK(compact.Run());
+  const auto& expected =
+      raw.Outputs().Tag("DETECTIONS").packets[0].Get<BatchDetections>();
+  const auto& actual =
+      compact.Outputs().Tag("DETECTIONS").packets[0].Get<BatchDetections>();
+  ASSERT_EQ(actual.size(), 2);
+  ASSERT_EQ(actual[0].size(), 2);
+  ASSERT_EQ(actual[1].size(), 1);
+  EXPECT_EQ(actual[0][0].label_id(0), 2);
+  EXPECT_EQ(actual[0][1].label_id(0), 0);
+  EXPECT_EQ(actual[1][0].score(0), 0.25f);
+  for (int row = 0; row < actual.size(); ++row) {
+    ASSERT_EQ(actual[row].size(), expected[row].size());
+    for (int i = 0; i < actual[row].size(); ++i) {
+      EXPECT_EQ(actual[row][i].SerializeAsString(),
+                expected[row][i].SerializeAsString());
+    }
+  }
+}
+
+TEST(YoloTensorsToDetectionsCalculatorTest, BestClassValidatesPackedLabels) {
+  CalculatorRunner runner(ParseTextProtoOrDie<CalculatorGraphConfig::Node>(R"pb(
+    calculator: "YoloTensorsToDetectionsCalculator"
+    input_stream: "TENSORS:tensors"
+    output_stream: "DETECTIONS:detections"
+    options {
+      [mediapipe.YoloTensorsToDetectionsCalculatorOptions.ext] {
+        layout: CHANNELS_LAST
+        num_classes: 3
+        accept_best_class: true
+      }
+    }
+  )pb"));
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  runner.MutableInputs()->Tag("TENSORS").packets.push_back(
+      Adopt(MakeBestClassTensors(
+                Tensor::Shape{1, 5, 5},
+                {0.5f, 0.5f, 0.2f, 0.2f, 0.9f, 0.5f, 0.5f, 0.2f, 0.2f, 0.9f,
+                 0.5f, 0.5f, 0.2f, 0.2f, 0.9f, 0.5f, 0.5f, 0.2f, 0.2f, 0.9f,
+                 0.5f, 0.5f, 0.2f, 0.2f, nan},
+                Tensor::Shape{1, 5}, {2, -1, 3, 10, 1})
+                .release())
+          .At(Timestamp(0)));
+  MP_ASSERT_OK(runner.Run());
+  const auto& actual =
+      runner.Outputs().Tag("DETECTIONS").packets[0].Get<BatchDetections>();
+  ASSERT_EQ(actual.size(), 1);
+  ASSERT_EQ(actual[0].size(), 1);
+  EXPECT_EQ(actual[0][0].label_id(0), 2);
+}
+
 TEST(YoloTensorsToDetectionsCalculatorTest, TopKKeepsHighestScores) {
   CalculatorRunner runner(ParseTextProtoOrDie<CalculatorGraphConfig::Node>(R"pb(
     calculator: "YoloTensorsToDetectionsCalculator"
@@ -221,6 +327,51 @@ TEST(YoloTensorsToDetectionsCalculatorTest, TopKKeepsHighestScores) {
   ASSERT_EQ(batch[0].size(), 2);
   EXPECT_NEAR(batch[0][0].score(0), 0.9f, 1e-5);  // sorted desc
   EXPECT_NEAR(batch[0][1].score(0), 0.6f, 1e-5);
+}
+
+TEST(YoloTensorsToDetectionsCalculatorTest, BlockBoundaryPreservesFilteredTies) {
+  CalculatorRunner runner(ParseTextProtoOrDie<CalculatorGraphConfig::Node>(R"pb(
+    calculator: "YoloTensorsToDetectionsCalculator"
+    input_stream: "TENSORS:tensors"
+    output_stream: "DETECTIONS:detections"
+    options {
+      [mediapipe.YoloTensorsToDetectionsCalculatorOptions.ext] {
+        layout: CHANNELS_FIRST
+        num_classes: 3
+        conf_threshold: 0.25
+        allow_classes: 2
+        allow_classes: 1
+        max_detections_before_nms: 2
+      }
+    }
+  )pb"));
+  constexpr int kAnchors = 257;
+  std::vector<float> values(7 * kAnchors);
+  const auto at = [&](int channel, int anchor) -> float& {
+    return values[channel * kAnchors + anchor];
+  };
+  at(4, 0) = 1.0f;  // A filtered class cannot win the argmax.
+  at(5, 0) = 0.24f;
+  at(0, 255) = 0.3f;
+  at(5, 255) = at(6, 255) = 0.25f;
+  at(0, 256) = 0.7f;
+  at(6, 256) = 0.9f;
+  runner.MutableInputs()->Tag("TENSORS").packets.push_back(
+      Adopt(MakeTensor(Tensor::Shape{1, 7, kAnchors}, values).release())
+          .At(Timestamp(0)));
+
+  MP_ASSERT_OK(runner.Run());
+  const auto& output = runner.Outputs().Tag("DETECTIONS").packets;
+  ASSERT_EQ(output.size(), 1);
+  const auto& row = output[0].Get<BatchDetections>()[0];
+  ASSERT_EQ(row.size(), 2);
+  // When no truncation is needed the decoder preserves anchor order.
+  EXPECT_EQ(row[0].label_id(0), 1);
+  EXPECT_FLOAT_EQ(row[0].score(0), 0.25f);
+  EXPECT_FLOAT_EQ(row[0].location_data().relative_bounding_box().xmin(), 0.3f);
+  EXPECT_EQ(row[1].label_id(0), 2);
+  EXPECT_FLOAT_EQ(row[1].score(0), 0.9f);
+  EXPECT_FLOAT_EQ(row[1].location_data().relative_bounding_box().xmin(), 0.7f);
 }
 
 // ---------------------------------------------------------------------------

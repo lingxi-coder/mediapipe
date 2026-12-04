@@ -17,6 +17,7 @@ package com.google.mediapipe.glutil;
 import android.graphics.SurfaceTexture;
 import android.opengl.GLES11Ext;
 import android.opengl.GLES20;
+import android.opengl.Matrix;
 import android.view.Surface;
 import java.nio.FloatBuffer;
 import java.util.HashMap;
@@ -100,6 +101,22 @@ public class ExternalTextureRenderer {
    */
   public void setRotation(int rotation) {
     this.rotation = rotation;
+  }
+
+  /** The transform from the converted frame's coordinates to the external texture. */
+  public float[] getOutputTextureTransform(SurfaceTexture surfaceTexture) {
+    surfaceTexture.getTransformMatrix(textureTransformMatrix);
+    float[] outputToInput = new float[16];
+    Matrix.setIdentityM(outputToInput, 0);
+    Matrix.translateM(outputToInput, 0, 0.5f, 0.5f, 0.0f);
+    if (flipY) {
+      Matrix.scaleM(outputToInput, 0, 1.0f, -1.0f, 1.0f);
+    }
+    Matrix.rotateM(outputToInput, 0, rotation * 90.0f, 0.0f, 0.0f, 1.0f);
+    Matrix.translateM(outputToInput, 0, -0.5f, -0.5f, 0.0f);
+    float[] transform = new float[16];
+    Matrix.multiplyMM(transform, 0, textureTransformMatrix, 0, outputToInput, 0);
+    return transform;
   }
 
   /**

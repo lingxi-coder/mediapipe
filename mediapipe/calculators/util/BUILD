@@ -292,6 +292,7 @@ cc_library(
         "//mediapipe/framework/formats:image_frame_opencv",
         "//mediapipe/framework/formats:image_opencv",
         "//mediapipe/framework/formats:video_stream_header",
+        "//mediapipe/framework/port:android_trace_section",
         "//mediapipe/framework/port:opencv_core",
         "//mediapipe/framework/port:opencv_imgproc",
         "//mediapipe/framework/port:vector",
@@ -450,6 +451,7 @@ cc_library(
         "//mediapipe/framework/formats:detection_cc_proto",
         "//mediapipe/framework/formats:image_frame",
         "//mediapipe/framework/formats:location",
+        "//mediapipe/framework/port:android_trace_section",
         "//mediapipe/framework/port:rectangle",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/log:absl_check",
@@ -856,6 +858,7 @@ cc_library(
         "//mediapipe/util:color_cc_proto",
         "//mediapipe/util:render_data_cc_proto",
         "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/synchronization",
     ],
     alwayslink = 1,
 )

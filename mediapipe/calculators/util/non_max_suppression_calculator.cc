@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <utility>
@@ -27,6 +28,7 @@
 #include "mediapipe/framework/formats/detection.pb.h"
 #include "mediapipe/framework/formats/image_frame.h"
 #include "mediapipe/framework/formats/location.h"
+#include "mediapipe/framework/port/android_trace_section.h"
 #include "mediapipe/framework/port/rectangle.h"
 
 namespace mediapipe {
@@ -52,6 +54,10 @@ bool RetainMaxScoringLabelOnly(Detection* detection) {
   ABSL_CHECK(detection->label_id_size() == detection->score_size() ||
              detection->label_size() == detection->score_size())
       << "Number of scores must be equal to number of detections.";
+  if (detection->score_size() == 1 && detection->label_id_size() <= 1 &&
+      detection->label_size() <= 1) {
+    return true;
+  }
 
   std::vector<std::pair<int, float>> indexed_scores;
   indexed_scores.reserve(detection->score_size());
@@ -198,8 +204,10 @@ class NonMaxSuppressionCalculator : public CalculatorBase {
   }
 
   absl::Status Process(CalculatorContext* cc) override {
-    // Add all input detections to the same vector.
+    AndroidTraceSection trace("DG detection NMS");
     Detections input_detections;
+    absl::flat_hash_map<int, Detections> category_index_to_detections;
+    bool has_detections = false;
     for (int i = 0; i < options_.num_detection_streams(); ++i) {
       const auto& detections_packet = cc->Inputs().Index(i).Value();
       // Check whether this stream has a packet for this timestamp.
@@ -207,13 +215,21 @@ class NonMaxSuppressionCalculator : public CalculatorBase {
         continue;
       }
       const auto& detections = detections_packet.Get<Detections>();
-
-      input_detections.insert(input_detections.end(), detections.begin(),
-                              detections.end());
+      has_detections |= !detections.empty();
+      if (options_.multiclass_nms()) {
+        for (const auto& detection : detections) {
+          for (int label : detection.label_id()) {
+            category_index_to_detections[label].push_back(detection);
+          }
+        }
+      } else {
+        input_detections.insert(input_detections.end(), detections.begin(),
+                                detections.end());
+      }
     }
 
     // Check if there are any detections at all.
-    if (input_detections.empty()) {
+    if (!has_detections) {
       if (options_.return_empty_detections()) {
         cc->Outputs().Index(0).Add(new Detections(), cc->InputTimestamp());
       }
@@ -221,21 +237,15 @@ class NonMaxSuppressionCalculator : public CalculatorBase {
     }
     auto retained_detections = std::make_unique<Detections>();
     if (options_.multiclass_nms()) {
-      absl::flat_hash_map<int, Detections> category_index_to_detections;
-      for (const auto& detection : input_detections) {
-        for (int index : detection.label_id()) {
-          category_index_to_detections[index].push_back(detection);
-        }
-      }
       // For each category, do non-maximum suppression separately.
       Detections detections_nms;
       for (auto& [index, detections] : category_index_to_detections) {
-        auto retained_detections_per_category = std::make_unique<Detections>();
-        DoNonMaxSuppression(detections, cc,
-                            retained_detections_per_category.get());
-        detections_nms.insert(detections_nms.end(),
-                              retained_detections_per_category->begin(),
-                              retained_detections_per_category->end());
+        Detections retained_per_category;
+        DoNonMaxSuppression(detections, cc, &retained_per_category);
+        detections_nms.insert(
+            detections_nms.end(),
+            std::make_move_iterator(retained_per_category.begin()),
+            std::make_move_iterator(retained_per_category.end()));
       }
 
       // Descending sort and shrink the collected detections according to max
@@ -249,7 +259,7 @@ class NonMaxSuppressionCalculator : public CalculatorBase {
       retained_detections->reserve(max_num_detections);
       for (int i = 0; i < max_num_detections; i++) {
         retained_detections->push_back(
-            detections_nms.at(indexed_scores.at(i).first));
+            std::move(detections_nms.at(indexed_scores.at(i).first)));
       }
     } else {
       DoNonMaxSuppression(input_detections, cc, retained_detections.get());
@@ -269,7 +279,7 @@ class NonMaxSuppressionCalculator : public CalculatorBase {
     pruned_detections.reserve(input_detections.size());
     for (auto& detection : input_detections) {
       if (RetainMaxScoringLabelOnly(&detection)) {
-        pruned_detections.push_back(detection);
+        pruned_detections.push_back(std::move(detection));
       }
     }
     IndexedScores indexed_scores = GetIndexedScores(pruned_detections);

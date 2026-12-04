@@ -88,4 +88,11 @@ message StreamingTilesToTensorBatchCalculatorOptions {
   optional int32 metadata_input_width = 14 [default = 0];
   optional int32 metadata_input_channels = 15 [default = 0];
   optional bool metadata_is_dynamic_batch = 16 [default = false];
+
+  // Input pixel values are mapped linearly to this float tensor range.
+  optional float output_range_min = 17 [default = 0.0];
+  optional float output_range_max = 18 [default = 1.0];
+
+  // Prefer a shareable AHardwareBuffer for the GLES batch tensor on Android.
+  optional bool prefer_ahwb = 19 [default = false];
 }

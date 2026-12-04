@@ -80,6 +80,11 @@ public class SurfaceOutput {
         mediapipeGraph.getNativeHandle(), surfaceHolderPacket.getNativeHandle(), surface);
   }
 
+  /** Stops new draws immediately. Call {@link #setSurface(Object)} to detach the window. */
+  public void stopRendering() {
+    nativeStopRendering(surfaceHolderPacket.getNativeHandle());
+  }
+
   /**
    * Connects an EGL surface to an output.
    *
@@ -101,6 +106,8 @@ public class SurfaceOutput {
   private native void nativeSetUpdatePresentationTime(long nativePacket, boolean updateTimestamp);
 
   private native void nativeSetSurface(long nativeContext, long nativePacket, Object surface);
+
+  private native void nativeStopRendering(long nativePacket);
 
   private native void nativeSetEglSurface(
       long nativeContext, long nativePacket, long nativeEglSurface);

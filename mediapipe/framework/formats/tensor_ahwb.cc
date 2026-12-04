@@ -82,10 +82,12 @@ absl::Status MapAHardwareBufferToGlBuffer(AHardwareBuffer* handle,
                              GL_MAP_READ_BIT | GL_MAP_WRITE_BIT |
                                  GL_MAP_COHERENT_BIT_EXT |
                                  GL_MAP_PERSISTENT_BIT_EXT);
-  if (glGetError() == GL_NO_ERROR) {
+  const GLenum error = glGetError();
+  if (error == GL_NO_ERROR) {
     return absl::OkStatus();
   } else {
-    return absl::InternalError("Error in glBufferStorageExternalEXT");
+    return absl::InternalError(
+        absl::StrFormat("glBufferStorageExternalEXT failed (0x%x)", error));
   }
 }
 
@@ -179,6 +181,7 @@ void Tensor::CreateEglSyncAndFd() const {
 
 Tensor::AHardwareBufferView Tensor::GetAHardwareBufferWriteView() const {
   auto lock(std::make_unique<absl::MutexLock>(&view_mutex_));
+  ABSL_CHECK(!read_only_cpu_buffer_) << "Tensor CPU buffer is read-only.";
   ABSL_CHECK_OK(AllocateAHardwareBuffer())
       << "AHardwareBuffer is not supported on the target system.";
   if (valid_ != 0) {
@@ -236,7 +239,8 @@ absl::Status Tensor::AllocateAHardwareBuffer() const {
 bool Tensor::AllocateAhwbMapToSsbo() const {
   if (__builtin_available(android 26, *)) {
     const bool had_ahwb = ahwb_ != nullptr;
-    if (AllocateAHardwareBuffer().ok()) {
+    const auto allocation = AllocateAHardwareBuffer();
+    if (allocation.ok()) {
       auto& releaser = gl_context_->GetCachedAttachment(kAhwbGpuReleaser);
       GLuint cached_ssbo = releaser.LookupSsbo(ahwb_->GetAHardwareBuffer());
       if (cached_ssbo != GL_INVALID_INDEX) {
@@ -245,13 +249,14 @@ bool Tensor::AllocateAhwbMapToSsbo() const {
       }
       glGenBuffers(1, &opengl_buffer_);
       glBindBuffer(GL_SHADER_STORAGE_BUFFER, opengl_buffer_);
-      if (MapAHardwareBufferToGlBuffer(ahwb_->GetAHardwareBuffer(),
-                                       ahwb_->spec().width)
-              .ok()) {
+      const auto import = MapAHardwareBufferToGlBuffer(
+          ahwb_->GetAHardwareBuffer(), ahwb_->spec().width);
+      if (import.ok()) {
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
         releaser.RegisterSsbo(*ahwb_, opengl_buffer_);
         return true;
       }
+      ABSL_LOG_FIRST_N(WARNING, 1) << import;
       glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
       glDeleteBuffers(1, &opengl_buffer_);
       opengl_buffer_ = GL_INVALID_INDEX;
@@ -279,6 +284,8 @@ bool Tensor::AllocateAhwbMapToSsbo() const {
       CompleteAndEraseUsages(ahwb_usages_);
       use_ahwb_ = false;
       ahwb_.reset();
+    } else {
+      ABSL_LOG_FIRST_N(WARNING, 1) << allocation;
     }
   }
   return false;
@@ -290,7 +297,9 @@ void Tensor::MoveCpuOrSsboToAhwb() const {
       ahwb_->Lock(HardwareBufferSpec::AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY);
   ABSL_CHECK_OK(dest) << "Lock of AHWB failed";
   if (valid_ & kValidCpu) {
-    std::memcpy(*dest, cpu_buffer_, bytes());
+    const void* source =
+        read_only_cpu_buffer_ ? read_only_cpu_buffer_.get() : cpu_buffer_;
+    std::memcpy(*dest, source, bytes());
     // Free CPU memory because next time AHWB is mapped instead.
     FreeCpuBuffer();
     valid_ &= ~kValidCpu;

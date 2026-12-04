@@ -72,9 +72,11 @@ Tensor::WebGpuTexture2dView Tensor::GetWebGpuTexture2dReadView(
     const wgpu::TextureFormat format =
         GetWebGpuTextureFormat(shape_, element_type_);
 
+    const void* source =
+        read_only_cpu_buffer_ ? read_only_cpu_buffer_.get() : cpu_buffer_;
     const auto texture_or_error = CreateWebGpuTexture2dAndUploadData(
         device, BhwcWidthFromShape(shape_), BhwcHeightFromShape(shape_), format,
-        kTextureUsage, queue, bytes_per_pixel, cpu_buffer_);
+        kTextureUsage, queue, bytes_per_pixel, const_cast<void*>(source));
     ABSL_QCHECK(texture_or_error.ok())
         << "Failed to create WebGPU texture: " << texture_or_error.status();
     webgpu_instance_ = service.instance();
@@ -91,6 +93,7 @@ Tensor::WebGpuTexture2dView Tensor::GetWebGpuTexture2dWriteView(
   ABSL_QCHECK(device)
       << "WebGpuTexture2dView: a valid wgpu device must be provided.";
   auto lock = std::make_unique<absl::MutexLock>(&view_mutex_);
+  ABSL_CHECK(!read_only_cpu_buffer_) << "Tensor CPU buffer is read-only.";
   // TODO: MLDrift expects 4-channel textures for writing output, this
   // may be possible to change in the future.
   wgpu::TextureFormat format;

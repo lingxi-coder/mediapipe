@@ -250,11 +250,19 @@ int64_t Graph::AddSurfaceOutput(const std::string& output_stream_name) {
   sink_node->add_input_side_packet(
       absl::StrCat("SURFACE:", input_side_packet_name));
 
-  auto it_inserted = output_surface_side_packets_.emplace(
-      input_side_packet_name,
+  return CreateSurfaceOutput(input_side_packet_name);
+#endif  // MEDIAPIPE_DISABLE_GPU
+}
+
+int64_t Graph::CreateSurfaceOutput(const std::string& side_packet_name) {
+#if MEDIAPIPE_DISABLE_GPU
+  return 0;
+#else
+  auto [it, inserted] = output_surface_side_packets_.emplace(
+      side_packet_name,
       AdoptAsUniquePtr(new mediapipe::EglSurfaceHolder()));
 
-  return WrapPacketIntoContext(it_inserted.first->second);
+  return inserted ? WrapPacketIntoContext(it->second) : 0;
 #endif  // MEDIAPIPE_DISABLE_GPU
 }
 

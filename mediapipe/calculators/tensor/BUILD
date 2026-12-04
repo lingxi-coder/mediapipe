@@ -885,6 +885,7 @@ cc_library(
         "//mediapipe/framework/api2:packet",
         "//mediapipe/framework/formats:tensor",
         "//mediapipe/framework/port",
+        "//mediapipe/framework/port:android_trace_section",
         "//mediapipe/framework/port:ret_check",
         "//mediapipe/util/tflite:tflite_model_loader",
         "//mediapipe/util/tflite:tflite_signature_reader",
@@ -927,6 +928,7 @@ cc_library(
             "//mediapipe/framework/formats:tensor_fd_finished_func",
             "//mediapipe/framework/formats:unique_fd",
             "//mediapipe/util:sync_wait",
+            "@com_google_absl//absl/time",
         ],
         # See the comment on :inference_calculator_litert.
         ":platform_apple_with_gpu": [
@@ -2662,6 +2664,7 @@ cc_library(
         "//mediapipe/framework/formats:detection_cc_proto",
         "//mediapipe/framework/formats:location_data_cc_proto",
         "//mediapipe/framework/formats:tensor",
+        "//mediapipe/framework/port:android_trace_section",
         "//mediapipe/framework/port:ret_check",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/status",

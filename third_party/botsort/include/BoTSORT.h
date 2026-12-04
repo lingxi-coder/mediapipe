@@ -41,12 +41,20 @@ public:
     std::vector<std::shared_ptr<Track>>
     predict_only(const cv::Mat &frame);
 
+    // Prediction without image features or global motion compensation.
+    std::vector<std::shared_ptr<Track>> predict_only();
+
     // Runs one association pass over the complete tracker pool. Unmatched
     // active/unconfirmed tracks are transitioned only when their predicted
     // center lies in observed_rois; association itself is never partitioned
     // by tile.
     std::vector<std::shared_ptr<Track>> track_observed(
             const std::vector<Detection> &detections, const cv::Mat &frame,
+            const std::vector<cv::Rect> &observed_rois);
+
+    // Associates detections using only frame geometry when GMC and ReID are off.
+    std::vector<std::shared_ptr<Track>> track_observed(
+            const std::vector<Detection> &detections, const cv::Size &frame_size,
             const std::vector<cv::Rect> &observed_rois);
 
 
@@ -111,8 +119,12 @@ private:
     static bool _center_is_observed(const std::shared_ptr<Track> &track,
                                     const std::vector<cv::Rect> &observed_rois,
                                     const cv::Size &frame_size);
+    std::vector<std::shared_ptr<Track>> _predict_only(const cv::Mat *frame);
+    std::vector<std::shared_ptr<Track>> _track_observed(
+            const std::vector<Detection> &detections, const cv::Size &frame_size,
+            const std::vector<cv::Rect> &observed_rois, const cv::Mat *frame);
     void _predict_tracks(
-            const cv::Mat &frame, const std::vector<Detection> &detections,
+            const cv::Mat *frame, const std::vector<Detection> &detections,
             std::vector<std::shared_ptr<Track>> *tracks_pool,
             std::vector<std::shared_ptr<Track>> *unconfirmed_tracks);
     std::vector<cv::Rect_<float>> _foreground_boxes(

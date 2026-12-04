@@ -125,6 +125,48 @@ TEST(StreamingTilesTest, FixedBatchPadsToCapacity) {
   EXPECT_EQ(info.tile_indices[0], 0);
 }
 
+TEST(StreamingTilesTest, NormalizesValidRowsAndKeepsZeroPadding) {
+  CalculatorRunner runner(ParseTextProtoOrDie<CalculatorGraphConfig::Node>(R"pb(
+    calculator: "StreamingTilesToTensorBatchCalculator"
+    input_stream: "IMAGE:image"
+    input_stream: "TILE_PLAN:plan"
+    input_side_packet: "METADATA:meta"
+    output_stream: "TENSORS:tensors"
+    output_stream: "BATCH_INFO:info"
+    options {
+      [mediapipe.StreamingTilesToTensorBatchCalculatorOptions.ext] {
+        output_range_min: -1.0
+        output_range_max: 1.0
+      }
+    }
+  )pb"));
+  runner.MutableSidePackets()->Tag("METADATA") =
+      MakePacket<InferenceMetadata>(Meta(4, 8, 8, 3, /*dynamic=*/false));
+  auto frame = WhiteFrame(16, 16);
+  for (int row = 0; row < frame->Height(); ++row) {
+    std::memset(frame->MutablePixelData() + row * frame->WidthStep(), 0,
+                8 * 3);
+  }
+  runner.MutableInputs()->Tag("IMAGE").packets.push_back(
+      Adopt(frame.release()).At(Timestamp(0)));
+  runner.MutableInputs()->Tag("TILE_PLAN").packets.push_back(
+      MakePacket<TilePlan>(TwoTiles()).At(Timestamp(0)));
+  MP_ASSERT_OK(runner.Run());
+
+  const auto& packets = runner.Outputs().Tag("TENSORS").packets;
+  ASSERT_EQ(packets.size(), 1);
+  const auto& tensors = packets.front().Get<std::vector<Tensor>>();
+  ASSERT_EQ(tensors.size(), 1);
+  const auto view = tensors.front().GetCpuReadView();
+  constexpr int kRowElements = 8 * 8 * 3;
+  for (int i = 0; i < kRowElements; ++i) {
+    EXPECT_FLOAT_EQ(view.buffer<float>()[i], -1.0f);
+    EXPECT_FLOAT_EQ(view.buffer<float>()[kRowElements + i], 1.0f);
+    EXPECT_FLOAT_EQ(view.buffer<float>()[2 * kRowElements + i], 0.0f);
+    EXPECT_FLOAT_EQ(view.buffer<float>()[3 * kRowElements + i], 0.0f);
+  }
+}
+
 TEST(StreamingTilesTest, DynamicBatchNoPadding) {
   CalculatorRunner runner(ParseTextProtoOrDie<CalculatorGraphConfig::Node>(R"pb(
     calculator: "StreamingTilesToTensorBatchCalculator"

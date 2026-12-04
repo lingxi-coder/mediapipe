@@ -66,6 +66,7 @@ public class FrameProcessor implements TextureFrameProcessor, AudioDataProcessor
   private String videoOutputStream;
   private SurfaceOutput videoSurfaceOutput;
   private final AtomicBoolean started = new AtomicBoolean(false);
+  private final AtomicBoolean closed = new AtomicBoolean(false);
   // Input stream of audio data. Can be null.
   private String audioInputStream;
   // Output stream of audio data. Can be null.
@@ -402,22 +403,24 @@ public class FrameProcessor implements TextureFrameProcessor, AudioDataProcessor
 
   /** Closes and cleans up the graph. */
   public void close() {
-    if (started.get()) {
-      try {
-        mediapipeGraph.closeAllPacketSources();
-        mediapipeGraph.waitUntilGraphDone();
-      } catch (MediaPipeException e) {
-        // Note: errors during Process are reported at the earliest opportunity,
-        // which may be addPacket or waitUntilDone, depending on timing. For consistency,
-        // we want to always report them using the same async handler if installed.
-        if (asyncErrorListener != null) {
-          asyncErrorListener.onError(e);
-        } else {
-          // TODO: do not suppress exceptions here!
-          Log.e(TAG, "Mediapipe error: ", e);
+    if (!closed.compareAndSet(false, true)) {
+      return;
+    }
+    try {
+      if (started.get()) {
+        try {
+          mediapipeGraph.closeAllPacketSources();
+          mediapipeGraph.waitUntilGraphDone();
+        } catch (MediaPipeException e) {
+          // Process errors can arrive while adding packets or while draining.
+          if (asyncErrorListener != null) {
+            asyncErrorListener.onError(e);
+          } else {
+            Log.e(TAG, "Mediapipe error: ", e);
+          }
         }
       }
-
+    } finally {
       try {
         mediapipeGraph.tearDown();
       } catch (MediaPipeException e) {

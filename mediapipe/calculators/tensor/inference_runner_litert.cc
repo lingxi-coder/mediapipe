@@ -11,6 +11,7 @@
 #endif  // MEDIAPIPE_METAL_ENABLED
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>  // IWYU pragma: keep
 #include <functional>
@@ -64,6 +65,7 @@
 #include "mediapipe/framework/formats/tensor.h"
 #include "mediapipe/framework/memory_manager.h"
 #include "mediapipe/framework/port.h"  // IWYU pragma: keep
+#include "mediapipe/framework/port/android_trace_section.h"
 #include "mediapipe/framework/port/ret_check.h"
 #include "mediapipe/util/tflite/tflite_model_loader.h"
 #include "mediapipe/util/tflite/tflite_signature_reader.h"
@@ -77,6 +79,12 @@
 #endif
 
 #if MEDIAPIPE_TENSOR_USE_AHWB
+#include <android/hardware_buffer.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "absl/time/time.h"  // from @com_google_absl
 #include "mediapipe/framework/formats/shared_fd.h"
 #include "mediapipe/framework/formats/tensor_fd_finished_func.h"  // IWYU pragma: keep
 #include "mediapipe/util/sync_wait.h"
@@ -89,6 +97,76 @@
 namespace mediapipe {
 
 namespace {
+
+constexpr size_t kSharedOutputSlots = 2;
+
+struct NpuOutputLease {
+  // The lock must be released before returning the buffer to the pool.
+  std::shared_ptr<litert::Environment> environment;
+  std::shared_ptr<litert::TensorBuffer> buffer;
+  litert::TensorBufferScopedLock lock;
+};
+
+#if MEDIAPIPE_TENSOR_USE_AHWB
+constexpr size_t kMaxSharedInputBuffers = 4;
+
+absl::StatusOr<UniqueFd> ExportBlobDmaBuf(AHardwareBuffer* buffer,
+                                          size_t size) {
+  AHardwareBuffer_Desc desc{};
+  AHardwareBuffer_describe(buffer, &desc);
+  if (desc.format != AHARDWAREBUFFER_FORMAT_BLOB || desc.width != size ||
+      desc.height != 1 || desc.layers != 1) {
+    return absl::FailedPreconditionError("Expected a linear hardware buffer");
+  }
+  // Use Android's handle transport to get an owned FD without relying on
+  // private native_handle layouts. Gralloc may also send metadata FDs.
+  int sockets[2];
+  if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sockets) != 0) {
+    return absl::UnavailableError("Could not create hardware buffer socket");
+  }
+  UniqueFd sender(sockets[0]);
+  UniqueFd receiver(sockets[1]);
+  if (AHardwareBuffer_sendHandleToUnixSocket(buffer, sender.Get()) != 0) {
+    return absl::UnavailableError("Could not export hardware buffer handle");
+  }
+  char payload[4096];
+  alignas(cmsghdr) char control[CMSG_SPACE(32 * sizeof(int))];
+  iovec data{payload, sizeof(payload)};
+  msghdr message{};
+  message.msg_iov = &data;
+  message.msg_iovlen = 1;
+  message.msg_control = control;
+  message.msg_controllen = sizeof(control);
+  if (recvmsg(receiver.Get(), &message, MSG_CMSG_CLOEXEC) <= 0) {
+    return absl::UnavailableError("Could not receive hardware buffer handle");
+  }
+  UniqueFd dma_buf;
+  size_t matches = 0;
+  for (auto* header = CMSG_FIRSTHDR(&message); header != nullptr;
+       header = CMSG_NXTHDR(&message, header)) {
+    if (header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS ||
+        header->cmsg_len < CMSG_LEN(0)) {
+      continue;
+    }
+    const size_t count = (header->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+    for (size_t i = 0; i < count; ++i) {
+      int fd;
+      std::memcpy(&fd, CMSG_DATA(header) + i * sizeof(fd), sizeof(fd));
+      UniqueFd received(fd);
+      const off_t length = lseek(fd, 0, SEEK_END);
+      if (length >= 0 && static_cast<uint64_t>(length) >= size) {
+        ++matches;
+        dma_buf = std::move(received);
+      }
+    }
+  }
+  if (matches != 1 || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+    return absl::FailedPreconditionError(
+        "No unique DMA-BUF for hardware buffer");
+  }
+  return dma_buf;
+}
+#endif  // MEDIAPIPE_TENSOR_USE_AHWB
 
 // Preferred buffer types for input and output tensors.
 // Note: Order indicates the priority of the buffer type, i.e. the order in
@@ -316,6 +394,15 @@ absl::StatusOr<litert::Environment> InitializeLiteRtEnvironment(
           /*.value=*/options.npu().dispatch_library_path().c_str(),
       });
     }
+    if (!options.npu().compiler_cache_dir().empty()) {
+      using Tag = litert::EnvironmentOptions::Tag;
+      environment_options.push_back(
+          {Tag::kCompilerCacheDir, options.npu().compiler_cache_dir().c_str()});
+      environment_options.push_back(
+          {Tag::kCompilerCacheMaxTotalSize, int64_t{64} * 1024 * 1024});
+      environment_options.push_back(
+          {Tag::kCompilerCacheMaxConfigsPerModel, int64_t{2}});
+    }
   }
 
   // By default, creating a LiteRT environment registers every accelerator it
@@ -409,6 +496,21 @@ absl::Status CopyMpTensorToMpTensor(const Tensor& src_tensor,
 }
 
 }  // namespace
+
+#if MEDIAPIPE_TENSOR_USE_AHWB
+struct InferenceRunnerLiteRt::DmaBufInput {
+  ~DmaBufInput() {
+    buffer.reset();
+    if (mapping != MAP_FAILED) munmap(mapping, size);
+  }
+
+  std::shared_ptr<AHardwareBuffer> hardware_buffer;
+  UniqueFd fd;
+  size_t size = 0;
+  void* mapping = MAP_FAILED;
+  std::optional<litert::TensorBuffer> buffer;
+};
+#endif  // MEDIAPIPE_TENSOR_USE_AHWB
 
 absl::StatusOr<std::unique_ptr<InferenceRunnerLiteRt>>
 InferenceRunnerLiteRt::Create(
@@ -848,7 +950,7 @@ InferenceRunnerLiteRt::Create(
           webgpu_service,
 #endif  // __EMSCRIPTEN__
           std::move(gl_context), std::move(model_packet),
-          std::make_unique<litert::Environment>(std::move(environment)),
+          std::make_shared<litert::Environment>(std::move(environment)),
           std::make_unique<litert::CompiledModel>(std::move(compiled_model)),
           run_async, enable_dynamic_resize, has_dynamic_dimension, use_npu,
           release_model_packet, signature_index, std::move(signature),
@@ -861,6 +963,13 @@ InferenceRunnerLiteRt::Create(
 
   runner->managed_input_buffers_.resize(num_inputs);
   runner->managed_output_buffers_.resize(num_outputs);
+  runner->zero_copy_io_ = use_npu && options.zero_copy_npu_io() && !run_async &&
+                          !has_dynamic_dimension &&
+                          runner->GetNumberOfFeedbackTensors() == 0;
+  runner->profile_io_ = use_npu && options.npu().profile_io();
+  if (runner->zero_copy_io_) {
+    runner->shared_output_buffers_.resize(num_outputs);
+  }
 
   std::vector<litert::TensorBufferRequirements> reqs;
   reqs.reserve(num_inputs);
@@ -887,7 +996,7 @@ InferenceRunnerLiteRt::InferenceRunnerLiteRt(
 #endif  // __EMSCRIPTEN__
     std::shared_ptr<mediapipe::GlContext> gl_context,
     api2::Packet<TfLiteModelPtr> model_packet,
-    std::unique_ptr<litert::Environment> environment,
+    std::shared_ptr<litert::Environment> environment,
     std::unique_ptr<litert::CompiledModel> compiled_model, bool run_async,
     bool enable_dynamic_resize, bool has_dynamic_dimension, bool use_npu,
     bool release_model_packet, int signature_index,
@@ -946,8 +1055,12 @@ InferenceRunnerLiteRt::~InferenceRunnerLiteRt() {
 #endif  // MEDIAPIPE_TENSOR_USE_AHWB
       managed_input_buffers_.clear();
       managed_output_buffers_.clear();
+      shared_output_buffers_.clear();
       feedback_manager_.reset();
       compiled_model_.reset();
+#if MEDIAPIPE_TENSOR_USE_AHWB
+      dma_buf_inputs_.clear();
+#endif
       environment_.reset();
     });
   }
@@ -962,8 +1075,13 @@ InferenceRunnerLiteRt::~InferenceRunnerLiteRt() {
 #endif  // MEDIAPIPE_TENSOR_USE_AHWB
   managed_input_buffers_.clear();
   managed_output_buffers_.clear();
+  shared_output_buffers_.clear();
   feedback_manager_.reset();
+  // LiteRT can retain its binding to the last input until model teardown.
   compiled_model_.reset();
+#if MEDIAPIPE_TENSOR_USE_AHWB
+  dma_buf_inputs_.clear();
+#endif
   environment_.reset();
 #if MEDIAPIPE_METAL_ENABLED
   // Released last: `environment_` holds an unretained pointer to this queue.
@@ -1356,6 +1474,62 @@ InferenceRunnerLiteRt::GetOrCreateAhwbTensorBuffer(
   return duplicated_buffer;
 }
 
+absl::StatusOr<litert::TensorBuffer> InferenceRunnerLiteRt::BindDmaBufInput(
+    const Tensor& tensor, const litert::RankedTensorType& tensor_type,
+    size_t size, InferenceRunContext& ctx) {
+  auto view = tensor.GetAHardwareBufferReadView();
+  AHardwareBuffer* handle = view.handle();
+  DmaBufInput* input = nullptr;
+  for (const auto& candidate : dma_buf_inputs_) {
+    if (candidate->hardware_buffer.get() != handle || candidate->size != size) {
+      continue;
+    }
+    LITERT_ASSIGN_OR_RETURN(const auto type, candidate->buffer->TensorType());
+    if (type == tensor_type) {
+      input = candidate.get();
+      break;
+    }
+  }
+  if (input == nullptr) {
+    if (dma_buf_inputs_.size() == kMaxSharedInputBuffers) {
+      return absl::ResourceExhaustedError("Shared input buffer cache is full");
+    }
+    auto entry = std::make_unique<DmaBufInput>();
+    ABSL_ASSIGN_OR_RETURN(entry->fd, ExportBlobDmaBuf(handle, size));
+    entry->size = size;
+    entry->mapping = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                          entry->fd.Get(), 0);
+    if (entry->mapping == MAP_FAILED) {
+      return absl::UnavailableError("Could not map the input DMA-BUF");
+    }
+    AHardwareBuffer_acquire(handle);
+    entry->hardware_buffer = {handle, AHardwareBuffer_release};
+    LITERT_ASSIGN_OR_RETURN(
+        entry->buffer, litert::TensorBuffer::CreateFromDmaBufBuffer(
+                           *environment_, tensor_type, entry->mapping,
+                           entry->fd.Get(), size, /*dmabuf_buffer_offset=*/0));
+    input = entry.get();
+    dma_buf_inputs_.push_back(std::move(entry));
+    ABSL_LOG_IF(INFO, profile_io_)
+        << "LiteRT bound GLES storage as DMA-BUF, bytes=" << size;
+  }
+  if (const int fence = view.GetWriteCompleteFenceFd(); fence >= 0) {
+    AndroidTraceSection wait("DG NPU input fence");
+    constexpr absl::Duration kProducerDeadline = absl::Seconds(2);
+    const auto status = SyncWait(fence, kProducerDeadline);
+    if (!status.ok()) {
+      // CPU staging would still read the same unfinished GL storage.
+      return absl::Status(absl::IsDeadlineExceeded(status)
+                              ? absl::StatusCode::kDeadlineExceeded
+                              : absl::StatusCode::kAborted,
+                          absl::StrCat("LiteRT GPU input fence: ", status.message()));
+    }
+  }
+  LITERT_ASSIGN_OR_RETURN(auto buffer, input->buffer->Duplicate());
+  ctx.active_input_views.push_back(std::move(view));
+  return buffer;
+}
+
 absl::StatusOr<litert::TensorBuffer>
 InferenceRunnerLiteRt::CreateAhwbInputTensorBufferFromMpTensor(
     const Tensor& mp_input_tensor, const litert::RankedTensorType& tensor_type,
@@ -1411,7 +1585,8 @@ InferenceRunnerLiteRt::CreateCpuInputTensorBufferFromMpTensor(
     size_t alignment,
     std::vector<InferenceRunnerLiteRt::MpTensorReadView>& mp_input_tensor_views,
     std::vector<std::unique_ptr<Tensor>>& mp_aligned_input_tensors) {
-  if (IsTensorAligned(tensor, alignment)) {
+  if (!tensor.has_read_only_cpu_buffer() &&
+      IsTensorAligned(tensor, alignment)) {
     // Alignment requirement met, create with zero-copy.
     auto input_tensor_view = tensor.GetCpuReadView();
     const void* input_tensor_data = input_tensor_view.buffer<void>();
@@ -1425,9 +1600,7 @@ InferenceRunnerLiteRt::CreateCpuInputTensorBufferFromMpTensor(
   }
   // Alignment requirement not met, create a new aligned MP tensor.
   ABSL_LOG_FIRST_N(WARNING, 1)
-      << "Input tensor memory is not aligned according to LiteRt's "
-         "memory "
-         "alignment requirements. Reallocating memory and copying data.";
+      << "Copying input tensor into aligned, padded CPU storage.";
   ABSL_ASSIGN_OR_RETURN(Tensor aligned_mp_input_tensor,
                         CreateTensorFromLiteRtRankedTensorType(
                             tensor_type, memory_manager_, alignment));
@@ -1658,6 +1831,35 @@ absl::Status InferenceRunnerLiteRt::PrepareInputBuffers(
           "); forcing managed copy fallback.");
     }
 
+#if MEDIAPIPE_TENSOR_USE_AHWB
+    if (zero_copy_io_ && !dma_buf_import_failed_ && !size_mismatch &&
+        !tensor_type.Layout().HasStrides() && tensor_to_use->ready_as_ahwb() &&
+        tensor_to_use->ready_as_opengl_buffer()) {
+      LITERT_ASSIGN_OR_RETURN(
+          const auto supported_types,
+          cached_input_buffer_requirements_[i].SupportedTypes());
+      if (absl::c_contains(supported_types,
+                           litert::TensorBufferType::kDmaBuf)) {
+        auto shared =
+            BindDmaBufInput(*tensor_to_use, tensor_type, buffer_size, ctx);
+        if (shared.ok()) {
+          litert_inputs[i] = *std::move(shared);
+          ++ctx.shared_inputs;
+          continue;
+        }
+        if (absl::IsDeadlineExceeded(shared.status()) ||
+            absl::IsAborted(shared.status())) {
+          return shared.status();
+        }
+        if (!absl::IsResourceExhausted(shared.status())) {
+          dma_buf_import_failed_ = true;
+          ABSL_LOG(WARNING)
+              << "LiteRT shared input unavailable: " << shared.status();
+        }
+      }
+    }
+#endif  // MEDIAPIPE_TENSOR_USE_AHWB
+
     // Host memory input tensors that don't meet the required alignment can't be
     // wrapped with zero-copy. When only the default host memory alignment is
     // required, copy them into the cached managed buffer (which CreateManaged()
@@ -1667,6 +1869,7 @@ absl::Status InferenceRunnerLiteRt::PrepareInputBuffers(
     // CreateCpuInputTensorBufferFromMpTensor().
     const bool unaligned_host_memory =
         !run_async_ && buffer_type == litert::TensorBufferType::kHostMemory &&
+        !tensor_to_use->has_read_only_cpu_buffer() &&
         alignment == LITERT_HOST_MEMORY_BUFFER_ALIGNMENT &&
         !IsTensorAligned(*tensor_to_use, alignment);
     const bool use_managed =
@@ -1689,8 +1892,29 @@ absl::Status InferenceRunnerLiteRt::PrepareInputBuffers(
                                                 tensor_type, buffer_size));
         managed_input_buffers_[i] = std::move(litert_buffer);
       }
-      ABSL_RETURN_IF_ERROR(CopyMpTensorToLiteRtBuffer(
-          *tensor_to_use, *managed_input_buffers_[i]));
+      auto& managed = *managed_input_buffers_[i];
+      // Read the SSBO straight into the delegate's mapped input if sharing
+      // is unavailable. An AHWB or CPU tensor can also be copied in one pass.
+      if (zero_copy_io_ && !size_mismatch &&
+          !tensor_type.Layout().HasStrides() &&
+          (buffer_type == litert::TensorBufferType::kFastRpc ||
+           buffer_type == litert::TensorBufferType::kDmaBuf)) {
+        LITERT_ASSIGN_OR_RETURN(
+            auto destination,
+            litert::TensorBufferScopedLock::Create(
+                managed, litert::TensorBuffer::LockMode::kWrite));
+        ABSL_RETURN_IF_ERROR(
+            tensor_to_use->CopyToCpuBuffer(destination.second, buffer_size));
+        ++ctx.input_copies;
+      } else {
+        if (profile_io_) {
+          ctx.input_copies += 1 + (tensor_to_use->ready_as_opengl_buffer() &&
+                                   !tensor_to_use->ready_on_cpu() &&
+                                   !tensor_to_use->ready_as_ahwb());
+        }
+        ABSL_RETURN_IF_ERROR(
+            CopyMpTensorToLiteRtBuffer(*tensor_to_use, managed));
+      }
       LITERT_ASSIGN_OR_RETURN(litert_inputs[i],
                               managed_input_buffers_[i]->Duplicate());
     } else {
@@ -1797,6 +2021,7 @@ absl::Status InferenceRunnerLiteRt::PrepareOutputBuffers(
     const std::vector<Tensor>& mp_output_tensors, InferenceRunContext& ctx) {
   const std::vector<litert::StringView> output_names = signature.OutputNames();
   ctx.litert_outputs.reserve(output_names.size());
+  if (zero_copy_io_) ctx.shared_outputs.resize(output_names.size());
 
   int mp_output_tensor_index = 0;
   for (int i = 0; i < output_names.size(); ++i) {
@@ -1841,7 +2066,38 @@ absl::Status InferenceRunnerLiteRt::PrepareOutputBuffers(
     const bool use_managed =
         size_mismatch ||
         absl::c_linear_search(kLiteRtManagedBufferTypes, buffer_type);
-    if (use_managed) {
+    if (zero_copy_io_ && !size_mismatch && !tensor_type.Layout().HasStrides() &&
+        (buffer_type == litert::TensorBufferType::kFastRpc ||
+         buffer_type == litert::TensorBufferType::kDmaBuf)) {
+      auto& pool = shared_output_buffers_[i];
+      auto available = absl::c_find_if(
+          pool, [](const auto& buffer) { return buffer.use_count() == 1; });
+      if (available != pool.end()) {
+        ctx.shared_outputs[i] = *available;
+      } else if (pool.size() < kSharedOutputSlots) {
+        LITERT_ASSIGN_OR_RETURN(
+            auto buffer,
+            litert::TensorBuffer::CreateManaged(*environment_, buffer_type,
+                                                tensor_type, buffer_size));
+        // Keep the device registration when another output slot is bound.
+        // The compiled model owns the registration until it is destroyed.
+        auto registered = compiled_model_->RegisterBuffer(buffer);
+        if (!registered) {
+          ABSL_LOG_FIRST_N(WARNING, 1)
+              << "LiteRT output preregistration unavailable: "
+              << registered.Error().Message();
+        }
+        pool.push_back(
+            std::make_shared<litert::TensorBuffer>(std::move(buffer)));
+        ctx.shared_outputs[i] = pool.back();
+      }
+    }
+    if (ctx.shared_outputs.size() > i && ctx.shared_outputs[i]) {
+      LITERT_ASSIGN_OR_RETURN(litert::TensorBuffer buffer,
+                              ctx.shared_outputs[i]->Duplicate());
+      ctx.litert_outputs.push_back(std::move(buffer));
+      ++mp_output_tensor_index;
+    } else if (use_managed) {
       ABSL_ASSIGN_OR_RETURN(bool needs_realloc,
                             NeedsReallocation(managed_output_buffers_[i],
                                               buffer_size, tensor_type));
@@ -1897,6 +2153,7 @@ absl::Status InferenceRunnerLiteRt::PrepareOutputBuffers(
                                     litert::TensorBuffer::LockMode::kWrite));
         if (src_bytes > 0 && dst_lock.second != src_lock.second) {
           std::memcpy(dst_lock.second, src_lock.second, src_bytes);
+          ++ctx.input_copies;
         }
         break;
       }
@@ -1968,7 +2225,10 @@ absl::StatusOr<std::vector<Tensor>> InferenceRunnerLiteRt::Run(
   }
 #endif  // MEDIAPIPE_METAL_ENABLED
 
+  using Clock = std::chrono::steady_clock;
+  const auto input_start = profile_io_ ? Clock::now() : Clock::time_point{};
   ABSL_RETURN_IF_ERROR(PrepareInputBuffers(signature_, tensor_span, ctx));
+  const auto input_end = profile_io_ ? Clock::now() : Clock::time_point{};
 
 #if MEDIAPIPE_METAL_ENABLED
   id<MTLCommandBuffer> input_command_buffer = nil;
@@ -2078,15 +2338,19 @@ absl::StatusOr<std::vector<Tensor>> InferenceRunnerLiteRt::Run(
       ctx.active_output_views.clear();
       ctx.active_input_views.clear();
 
-      ABSL_RETURN_IF_ERROR(CopyLiteRtManagedOutputBuffersToMpTensors(
-          ctx.litert_outputs, mp_output_tensors));
+      ABSL_RETURN_IF_ERROR(PublishOutputBuffers(ctx, mp_output_tensors));
     }
 #else
     return absl::InternalError("LiteRT requires AHWB support to run async");
 #endif  // MEDIAPIPE_TENSOR_USE_AHWB
   } else {
-    LITERT_RETURN_IF_ERROR(compiled_model_->Run(
-        signature_index_, ctx.litert_inputs, ctx.litert_outputs));
+    const auto run_start = profile_io_ ? Clock::now() : Clock::time_point{};
+    {
+      AndroidTraceSection run("DG LiteRT run");
+      LITERT_RETURN_IF_ERROR(compiled_model_->Run(
+          signature_index_, ctx.litert_inputs, ctx.litert_outputs));
+    }
+    const auto run_end = profile_io_ ? Clock::now() : Clock::time_point{};
 
 #if MEDIAPIPE_METAL_ENABLED
     if (output_command_buffer) {
@@ -2101,15 +2365,27 @@ absl::StatusOr<std::vector<Tensor>> InferenceRunnerLiteRt::Run(
     ctx.active_output_views.clear();
     ctx.active_input_views.clear();
 
-    ABSL_RETURN_IF_ERROR(CopyLiteRtManagedOutputBuffersToMpTensors(
-        ctx.litert_outputs, mp_output_tensors));
+    ABSL_RETURN_IF_ERROR(PublishOutputBuffers(ctx, mp_output_tensors));
+    if (profile_io_) {
+      const auto output_end = Clock::now();
+      const auto ms = [](auto duration) {
+        return std::chrono::duration<double, std::milli>(duration).count();
+      };
+      ABSL_LOG(INFO) << "LiteRT IO shared_inputs=" << ctx.shared_inputs
+                     << " published_outputs=" << ctx.published_outputs
+                     << " input_copies=" << ctx.input_copies
+                     << " output_copies=" << ctx.output_copies
+                     << " input_ms=" << ms(input_end - input_start)
+                     << " model_ms=" << ms(run_end - run_start)
+                     << " output_ms=" << ms(output_end - run_end);
+    }
   }
   return std::move(mp_output_tensors);
 }
 
-absl::Status InferenceRunnerLiteRt::CopyLiteRtManagedOutputBuffersToMpTensors(
-    std::vector<litert::TensorBuffer>& output_buffers,
-    std::vector<Tensor>& mp_output_tensors) {
+absl::Status InferenceRunnerLiteRt::PublishOutputBuffers(
+    InferenceRunContext& ctx, std::vector<Tensor>& mp_output_tensors) {
+  auto& output_buffers = ctx.litert_outputs;
   RET_CHECK_EQ(output_buffers.size(),
                mp_output_tensors.size() + GetNumberOfFeedbackTensors());
   int mp_output_tensor_index = 0;
@@ -2117,6 +2393,21 @@ absl::Status InferenceRunnerLiteRt::CopyLiteRtManagedOutputBuffersToMpTensors(
     if (feedback_manager_ &&
         feedback_manager_->IsFeedbackOutputTensorAtIndex(i)) {
       continue;
+    }
+    Tensor& tensor = mp_output_tensors[mp_output_tensor_index++];
+    if (ctx.shared_outputs.size() > i && ctx.shared_outputs[i]) {
+      auto& buffer = ctx.shared_outputs[i];
+      auto locked = litert::TensorBufferScopedLock::Create(
+          *buffer, litert::TensorBuffer::LockMode::kRead);
+      if (locked) {
+        auto owner = std::make_shared<NpuOutputLease>(NpuOutputLease{
+            environment_, std::move(buffer), std::move(locked->first)});
+        tensor.SetReadOnlyCpuBuffer(
+            std::shared_ptr<const void>(std::move(owner), locked->second));
+        ++ctx.published_outputs;
+        continue;
+      }
+      ABSL_LOG_FIRST_N(WARNING, 1) << "Could not lease LiteRT NPU output";
     }
     LITERT_ASSIGN_OR_RETURN(
         size_t litert_size, output_buffers[i].Size(),
@@ -2127,14 +2418,13 @@ absl::Status InferenceRunnerLiteRt::CopyLiteRtManagedOutputBuffersToMpTensors(
 
     // If there was a physical/logical size mismatch, we must force copying the
     // output back to the logical MP tensor.
-    const bool size_mismatch =
-        (litert_size != mp_output_tensors[mp_output_tensor_index].bytes());
+    const bool size_mismatch = (litert_size != tensor.bytes());
     if (size_mismatch ||
         absl::c_linear_search(kLiteRtManagedBufferTypes, buffer_type)) {
-      ABSL_RETURN_IF_ERROR(CopyLiteRtBufferToMpTensor(
-          output_buffers[i], mp_output_tensors[mp_output_tensor_index]));
+      ABSL_RETURN_IF_ERROR(
+          CopyLiteRtBufferToMpTensor(output_buffers[i], tensor));
+      ++ctx.output_copies;
     }
-    mp_output_tensor_index++;
   }
   return absl::OkStatus();
 }

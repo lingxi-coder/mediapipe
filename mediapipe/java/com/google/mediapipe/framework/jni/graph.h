@@ -136,6 +136,7 @@ class Graph {
   // Returns a native packet handle for the mediapipe::EglSurfaceHolder, or 0 in
   // case of failure.
   int64_t AddSurfaceOutput(const std::string& stream_name);
+  int64_t CreateSurfaceOutput(const std::string& side_packet_name);
 
   // Sets a parent GL context to use for texture sharing.
   absl::Status SetParentGlContext(int64_t java_gl_context);

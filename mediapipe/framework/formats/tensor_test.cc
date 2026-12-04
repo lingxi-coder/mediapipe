@@ -1,7 +1,9 @@
 #include "mediapipe/framework/formats/tensor.h"
 
+#include <array>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -116,6 +118,28 @@ TEST(Cpu, TestViewMove) {
   auto p2 = v2.buffer<float>();
   EXPECT_EQ(p1, p2);
   EXPECT_EQ(v1.buffer<float>(), nullptr);  // NOLINT
+}
+
+TEST(Cpu, ReadOnlyStorageSurvivesTensorMove) {
+  auto storage = std::make_shared<std::array<float, 2>>(
+      std::array<float, 2>{0.25f, 0.75f});
+  std::weak_ptr<const void> owner = storage;
+  const float* address = storage->data();
+  Tensor source(Tensor::ElementType::kFloat32, Tensor::Shape{2});
+  source.SetReadOnlyCpuBuffer(
+      std::shared_ptr<const void>(std::move(storage), address));
+  {
+    Tensor moved(std::move(source));
+    ASSERT_FALSE(owner.expired());
+    {
+      auto view = moved.GetCpuReadView();
+      EXPECT_EQ(view.buffer<float>(), address);
+    }
+    std::array<float, 2> copied{};
+    EXPECT_TRUE(moved.CopyToCpuBuffer(copied.data(), sizeof(copied)).ok());
+    EXPECT_EQ(copied, (std::array<float, 2>{0.25f, 0.75f}));
+  }
+  EXPECT_TRUE(owner.expired());
 }
 
 TEST(TensorCpuPoolTest, DestroyedTensorReturnsBufferToPoolAndIsReused) {

@@ -142,6 +142,11 @@ class StreamingTilesToTensorBatchCalculator : public Node {
   absl::Status Open(CalculatorContext* cc) override {
     options_ = cc->Options<
         mediapipe::StreamingTilesToTensorBatchCalculatorOptions>();
+    range_min_ = options_.output_range_min();
+    range_scale_ = options_.output_range_max() - range_min_;
+    RET_CHECK(std::isfinite(range_min_) && std::isfinite(range_scale_) &&
+              range_scale_ > 0)
+        << "The tile tensor output range must be finite and increasing.";
     if (kSideMeta(cc).IsConnected()) {
       meta_ = kSideMeta(cc).Get();
       if (options_.has_metadata_batch_capacity() ||
@@ -294,6 +299,7 @@ class StreamingTilesToTensorBatchCalculator : public Node {
     if (!gl_writer_ && !command_queue_) return absl::OkStatus();
     return gl_helper_.RunInGlContext([this]() -> absl::Status {
       gl_writer_.reset();
+      external_gl_writer_.reset();
       command_queue_.reset();
       gpu_zero_copy_active_ = false;
       return absl::OkStatus();
@@ -390,7 +396,8 @@ class StreamingTilesToTensorBatchCalculator : public Node {
                        alpha_to_rgb_conversion);
           model_input = &rgb_workspace_;
         }
-        model_input->convertTo(f32_workspace_, CV_32FC(C), 1.0 / 255.0);
+        model_input->convertTo(f32_workspace_, CV_32FC(C),
+                               range_scale_ / 255.0, range_min_);
         float* row = buf + static_cast<size_t>(r) * H * W * tensor_channels;
         const float* pixels = f32_workspace_.ptr<float>(0);
         if (physical_metal_input) {
@@ -460,30 +467,44 @@ class StreamingTilesToTensorBatchCalculator : public Node {
 
       ABSL_RETURN_IF_ERROR(gl_helper_.RunInGlContext([&]() -> absl::Status {
         auto src = gl_helper_.CreateSourceTexture(gpu);
-        // GpuBuffer textures are 4-channel (e.g. BGRA32); GL sampling returns
-        // normalized [0,1], so alpha=1 (NOT 1/255) matches the CPU uint8/255.
+        const auto* texture_transform = src.texture_transform();
+        auto* writer = gl_writer_.get();
+        if (texture_transform) {
+          if (!external_gl_writer_) {
+            ABSL_ASSIGN_OR_RETURN(
+                external_gl_writer_,
+                TiledBatchGlWriter::Create(
+                    gl_helper_.GetGlContext(), W, H, C, BorderMode::kReplicate,
+                    /*input_starts_at_bottom=*/false, /*external_input=*/true));
+          }
+          writer = external_gl_writer_.get();
+        }
+        // GL samples normalized [0,1] directly.
         tflite::gpu::gl::GlTexture input_texture(
-            GL_TEXTURE_2D, src.name(), GL_RGBA,
+            src.target(), src.name(), GL_RGBA,
             src.width() * src.height() * 4, /*layer=*/0, /*owned=*/false);
         const tflite::gpu::HW tex_size(src.height(), src.width());
 
-        auto write_view = tensor.GetOpenGlBufferWriteView();
+        auto write_view = tensor.GetOpenGlBufferWriteView(
+            options_.prefer_ahwb()
+                ? Tensor::OpenGlBufferStorage::kPreferAHardwareBuffer
+                : Tensor::OpenGlBufferStorage::kDefault);
         tflite::gpu::gl::GlBuffer dest(GL_SHADER_STORAGE_BUFFER,
                                        write_view.name(), tensor.bytes(),
                                        /*offset=*/0, /*has_ownership=*/false);
         for (int r = 0; r < rows; ++r) {
           const RotatedRect rr = RoiToRotatedRect(geom->effective_pixel_rois[r]);
-          ABSL_RETURN_IF_ERROR(gl_writer_->WriteTileRow(
-              input_texture, tex_size, rr, r, /*alpha=*/1.0f, /*beta=*/0.0f,
-              command_queue_.get(), &dest));
+          ABSL_RETURN_IF_ERROR(writer->WriteTileRow(
+              input_texture, tex_size, rr, r, range_scale_, range_min_,
+              command_queue_.get(), &dest, texture_transform));
         }
         // Clear padding rows [rows, N) on the GPU: alpha=0,beta=0 writes zeros
         // via the same shader (no GLES buffer-clear extension needed).
         const RotatedRect full = RoiToRotatedRect(TilePixelRoi{0, 0, fw, fh});
         for (int r = rows; r < N; ++r) {
-          ABSL_RETURN_IF_ERROR(gl_writer_->WriteTileRow(
+          ABSL_RETURN_IF_ERROR(writer->WriteTileRow(
               input_texture, tex_size, full, r, /*alpha=*/0.0f, /*beta=*/0.0f,
-              command_queue_.get(), &dest));
+              command_queue_.get(), &dest, texture_transform));
         }
         return absl::OkStatus();
         // write_view destructs here -> GL fence created; downstream inference's
@@ -584,7 +605,7 @@ class StreamingTilesToTensorBatchCalculator : public Node {
           const RotatedRect rr =
               RoiToRotatedRect(geom->effective_pixel_rois[0]);
           ABSL_RETURN_IF_ERROR(metal_writer_->WriteTileRow(
-              texture, rr, /*tile_row=*/0, /*alpha=*/1.0f, /*beta=*/0.0f,
+              texture, rr, /*tile_row=*/0, range_scale_, range_min_,
               command_buffer, write_view.buffer()));
           [command_buffer commit];
           // write_view destructs here -> Metal fence; downstream Metal
@@ -623,13 +644,12 @@ class StreamingTilesToTensorBatchCalculator : public Node {
           id<MTLCommandBuffer> command_buffer = [metal_helper_ commandBuffer];
           const auto& write_view =
               MtlBufferView::GetWriteView(tensor, command_buffer);
-          // GpuBuffer textures are 4-channel; Metal samples them as [0,1], so
-          // alpha=1 (NOT 1/255) matches the CPU uint8/255 normalization.
+          // Metal samples normalized [0,1] directly.
           for (int r = 0; r < rows; ++r) {
             const RotatedRect rr =
                 RoiToRotatedRect(geom->effective_pixel_rois[r]);
             ABSL_RETURN_IF_ERROR(metal_writer_->WriteTileRow(
-                texture, rr, r, /*alpha=*/1.0f, /*beta=*/0.0f, command_buffer,
+                texture, rr, r, range_scale_, range_min_, command_buffer,
                 write_view.buffer()));
           }
           // Clear padding rows [rows, N): alpha=0,beta=0 writes zeros.
@@ -819,6 +839,8 @@ class StreamingTilesToTensorBatchCalculator : public Node {
 
   mediapipe::StreamingTilesToTensorBatchCalculatorOptions options_;
   InferenceMetadata meta_;
+  float range_min_ = 0.0f;
+  float range_scale_ = 1.0f;
   bool dynamic_batch_ = false;
   BoundedLruCache<std::shared_ptr<const TileBatchGeometry>> matrix_cache_{0};
   // Monotonic synthetic timestamp for output packets. Incremented after each
@@ -840,6 +862,7 @@ class StreamingTilesToTensorBatchCalculator : public Node {
   mediapipe::GlCalculatorHelper gl_helper_;
   std::unique_ptr<tflite::gpu::gl::CommandQueue> command_queue_;
   std::unique_ptr<TiledBatchGlWriter> gl_writer_;
+  std::unique_ptr<TiledBatchGlWriter> external_gl_writer_;
   bool gpu_zero_copy_active_ = false;
 #endif  // MEDIAPIPE_STREAMING_TILES_GPU_ZERO_COPY
 #if MEDIAPIPE_STREAMING_TILES_METAL_ZERO_COPY

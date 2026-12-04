@@ -546,6 +546,13 @@ message InferenceCalculatorOptions {
           Darwinn darwinn = 3;
           Qualcomm qualcomm = 4;
         }
+
+        // Log tensor transfer counts and stage timings for device profiling.
+        optional bool profile_io = 5 [default = false];
+
+        // An existing writable directory for LiteRT's compiled model cache.
+        // LiteRT validates entries against the model and backend configuration.
+        optional string compiler_cache_dir = 6;
       }
       optional Npu npu = 10;
 
@@ -573,6 +580,10 @@ message InferenceCalculatorOptions {
       // on the first packet is not enabled, so the option is ignored (with a
       // warning) and the runner is always created in Open().
       optional bool defer_runner_creation = 13 [default = false];
+
+      // Share compatible GPU inputs and publish CPU-readable NPU output
+      // storage directly for synchronous inference.
+      optional bool zero_copy_npu_io = 14 [default = false];
     }
 
     oneof delegate {

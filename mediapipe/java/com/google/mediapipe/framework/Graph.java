@@ -227,6 +227,14 @@ public class Graph {
         this, Packet.create(nativeAddSurfaceOutput(nativeGraphHandle, streamName)));
   }
 
+  /** Supplies a window to a Surface holder side packet declared by the graph. */
+  public synchronized SurfaceOutput createSurfaceOutput(String sidePacketName) {
+    Preconditions.checkState(nativeGraphHandle != 0 && !startRunningGraphCalled);
+    long handle = nativeCreateSurfaceOutput(nativeGraphHandle, sidePacketName);
+    Preconditions.checkState(handle != 0, "Unable to create Surface holder: %s", sidePacketName);
+    return new SurfaceOutput(this, Packet.create(handle));
+  }
+
   /**
    * Sets the input side packets needed for running the graph.
    *
@@ -641,6 +649,7 @@ public class Graph {
       boolean observeTimestampBounds);
 
   private native long nativeAddSurfaceOutput(long context, String streamName);
+  private native long nativeCreateSurfaceOutput(long context, String sidePacketName);
 
   private native void nativeLoadBinaryGraph(long context, String path);
 

@@ -36,6 +36,9 @@ JNIEXPORT void JNICALL MEDIAPIPE_SURFACE_OUTPUT_METHOD(nativeSetSurface)(
     JNIEnv* env, jobject thiz, jlong context, jlong packet, jobject surface);
 #endif  // __ANDROID__
 
+JNIEXPORT void JNICALL MEDIAPIPE_SURFACE_OUTPUT_METHOD(nativeStopRendering)(
+    JNIEnv* env, jobject thiz, jlong packet);
+
 JNIEXPORT void JNICALL MEDIAPIPE_SURFACE_OUTPUT_METHOD(nativeSetEglSurface)(
     JNIEnv* env, jobject thiz, jlong context, jlong packet, jlong surface);
 

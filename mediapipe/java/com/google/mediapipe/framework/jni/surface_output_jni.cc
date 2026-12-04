@@ -61,6 +61,11 @@ JNIEXPORT void JNICALL MEDIAPIPE_SURFACE_OUTPUT_METHOD(
   surface_holder->update_presentation_time = update_presentation_time;
 }
 
+JNIEXPORT void JNICALL MEDIAPIPE_SURFACE_OUTPUT_METHOD(nativeStopRendering)(
+    JNIEnv* env, jobject thiz, jlong packet) {
+  GetSurfaceHolder(packet)->rendering_enabled = false;
+}
+
 JNIEXPORT void JNICALL MEDIAPIPE_SURFACE_OUTPUT_METHOD(nativeSetSurface)(
     JNIEnv* env, jobject thiz, jlong context, jlong packet, jobject surface) {
 #ifdef __ANDROID__
@@ -115,6 +120,7 @@ JNIEXPORT void JNICALL MEDIAPIPE_SURFACE_OUTPUT_METHOD(nativeSetSurface)(
         }
         surface_holder->surface = egl_surface;
         surface_holder->owned = egl_surface != EGL_NO_SURFACE;
+        surface_holder->rendering_enabled = egl_surface != EGL_NO_SURFACE;
         return absl::OkStatus();
       });
 
@@ -148,6 +154,7 @@ JNIEXPORT void JNICALL MEDIAPIPE_SURFACE_OUTPUT_METHOD(nativeSetEglSurface)(
     }
     surface_holder->surface = egl_surface;
     surface_holder->owned = false;
+    surface_holder->rendering_enabled = egl_surface != EGL_NO_SURFACE;
   }
 
   if (old_surface != EGL_NO_SURFACE) {

@@ -17,12 +17,14 @@
 #include "absl/log/absl_log.h"           // from @com_google_absl
 #include "absl/status/status.h"          // from @com_google_absl
 #include "absl/status/status_macros.h"   // from @com_google_absl
+#include "absl/strings/str_cat.h"         // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "mediapipe/framework/api2/node.h"
 #include "mediapipe/framework/api2/packet.h"
 #include "mediapipe/framework/api2/port.h"
 #include "mediapipe/framework/calculator_framework.h"
 #include "mediapipe/framework/formats/image.h"
+#include "mediapipe/framework/port/android_trace_section.h"
 #include "mediapipe/framework/port/ret_check.h"
 #include "mediapipe/gpu/egl_surface_holder.h"
 #include "mediapipe/gpu/gl_base.h"
@@ -123,6 +125,7 @@ absl::Status GlSurfaceSinkCalculator::Open(CalculatorContext* cc) {
 absl::Status GlSurfaceSinkCalculator::Process(CalculatorContext* cc) {
   return helper_.RunInGlContext([this, &cc]() -> absl::Status {
     absl::MutexLock lock(surface_holder_->mutex);
+    if (!surface_holder_->rendering_enabled) return absl::OkStatus();
     EGLSurface surface = surface_holder_->surface;
     if (surface == EGL_NO_SURFACE) {
       ABSL_LOG_EVERY_N(INFO, 300) << "GlSurfaceSinkCalculator: no surface";
@@ -173,11 +176,14 @@ absl::Status GlSurfaceSinkCalculator::Process(CalculatorContext* cc) {
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(src.target(), src.name());
 
-    ABSL_RETURN_IF_ERROR(
-        renderer_->GlRender(src.width(), src.height(), dst_width, dst_height,
-                            scale_mode_, mediapipe::FrameRotation::kNone,
-                            /*flip_horizontal=*/false, /*flip_vertical=*/false,
-                            /*flip_texture=*/surface_holder_->flip_y));
+    {
+      AndroidTraceSection draw("DG surface draw");
+      ABSL_RETURN_IF_ERROR(
+          renderer_->GlRender(src.width(), src.height(), dst_width, dst_height,
+                              scale_mode_, mediapipe::FrameRotation::kNone,
+                              /*flip_horizontal=*/false, /*flip_vertical=*/false,
+                              /*flip_texture=*/surface_holder_->flip_y));
+    }
 
     glBindTexture(src.target(), 0);
 
@@ -191,8 +197,16 @@ absl::Status GlSurfaceSinkCalculator::Process(CalculatorContext* cc) {
     }
 #endif
 
-    success = eglSwapBuffers(display, surface);
-    RET_CHECK(success) << "failed to swap buffers";
+    {
+      AndroidTraceSection swap(
+          AndroidTraceSection::Enabled()
+              ? absl::StrCat("DG surface swap ", packet.Timestamp().Value()).c_str()
+              : nullptr);
+      success = !surface_holder_->rendering_enabled ||
+                eglSwapBuffers(display, surface);
+    }
+    RET_CHECK(success || !surface_holder_->rendering_enabled)
+        << "failed to swap buffers";
 
     success = eglMakeCurrent(display, old_surface, old_surface, context);
     RET_CHECK(success) << "failed to restore old surface";

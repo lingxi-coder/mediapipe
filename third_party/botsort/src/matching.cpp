@@ -20,12 +20,12 @@ iou_distance(const std::vector<std::shared_ptr<Track>> &tracks,
 
     if (num_tracks > 0 && num_detections > 0)
     {
-        for (int i = 0; i < num_tracks; i++)
+        for (int j = 0; j < num_detections; j++)
         {
-            for (int j = 0; j < num_detections; j++)
+            const auto &detection_box = detections[j]->tlwh();
+            for (int i = 0; i < num_tracks; i++)
             {
-                cost_matrix(i, j) = 1.0F - iou(tracks[i]->get_tlwh(),
-                                               detections[j]->get_tlwh());
+                cost_matrix(i, j) = 1.0F - iou(tracks[i]->tlwh(), detection_box);
 
                 if (cost_matrix(i, j) > max_iou_distance)
                 {
@@ -49,12 +49,12 @@ CostMatrix iou_distance(const std::vector<std::shared_ptr<Track>> &tracks,
                                   static_cast<Eigen::Index>(num_detections));
     if (num_tracks > 0 && num_detections > 0)
     {
-        for (int i = 0; i < num_tracks; i++)
+        for (int j = 0; j < num_detections; j++)
         {
-            for (int j = 0; j < num_detections; j++)
+            const auto &detection_box = detections[j]->tlwh();
+            for (int i = 0; i < num_tracks; i++)
             {
-                cost_matrix(i, j) = 1.0F - iou(tracks[i]->get_tlwh(),
-                                               detections[j]->get_tlwh());
+                cost_matrix(i, j) = 1.0F - iou(tracks[i]->tlwh(), detection_box);
             }
         }
     }

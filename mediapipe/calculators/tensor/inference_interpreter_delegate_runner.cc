@@ -189,6 +189,7 @@ absl::StatusOr<std::vector<Tensor>> InferenceInterpreterDelegateRunner::Run(
 
   // Input tensor views for TfLite custom allocation. They must outlive the
   // inference call to provide Tensor read access to the interpreter.
+  std::vector<Tensor> padded_inputs;
   std::vector<Tensor::CpuReadView> input_tensor_views;
   input_tensor_views.reserve(tensor_span.size());
 
@@ -223,7 +224,20 @@ absl::StatusOr<std::vector<Tensor>> InferenceInterpreterDelegateRunner::Run(
     // TODO b/329100795 - can TfLite custom allocation work with dynamic
     // tensors?
     if (enable_zero_copy_tensor_io_) {
-      auto input_tensor_view = input_tensor.GetCpuReadView();
+      const Tensor* allocation_tensor = &input_tensor;
+      if (input_tensor.has_read_only_cpu_buffer()) {
+        // TfLite kernels may read padding beyond the logical tensor size.
+        if (padded_inputs.empty()) padded_inputs.reserve(tensor_span.size());
+        Tensor& padded =
+            padded_inputs.emplace_back(input_tensor.element_type(),
+                                       input_tensor.shape(), nullptr,
+                                       tflite::kDefaultTensorAlignment);
+        auto write_view = padded.GetCpuWriteView();
+        ABSL_RETURN_IF_ERROR(input_tensor.CopyToCpuBuffer(
+            write_view.buffer<void>(), padded.bytes()));
+        allocation_tensor = &padded;
+      }
+      auto input_tensor_view = allocation_tensor->GetCpuReadView();
       RET_CHECK(IsAlignedWithTFLiteDefaultAlignment(
           input_tensor_view.buffer<const void>()))
           << "TfLite custom tensor allocation of input tensors is enabled but "

@@ -35,6 +35,15 @@ package com.google.mediapipe.framework;
  * source to the renderer, bypassing MediaPipe.
  */
 public interface TextureFrame extends TextureReleaseCallback {
+  /**
+   * Returns the column-major sampling transform for an external GLES texture.
+   * The coordinates before the transform are normalized MediaPipe image
+   * coordinates. A regular 2D frame returns null.
+   */
+  default float[] getExternalTextureTransform() {
+    return null;
+  }
+
   /** The OpenGL name of the texture. */
   int getTextureName();
 

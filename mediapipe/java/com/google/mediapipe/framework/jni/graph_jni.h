@@ -69,6 +69,9 @@ JNIEXPORT void JNICALL GRAPH_METHOD(nativeAddMultiStreamCallback)(
 JNIEXPORT jlong JNICALL GRAPH_METHOD(nativeAddSurfaceOutput)(
     JNIEnv* env, jobject thiz, jlong context, jstring stream_name);
 
+JNIEXPORT jlong JNICALL GRAPH_METHOD(nativeCreateSurfaceOutput)(
+    JNIEnv* env, jobject thiz, jlong context, jstring side_packet_name);
+
 JNIEXPORT void JNICALL GRAPH_METHOD(nativeRunGraphUntilClose)(
     JNIEnv* env, jobject thiz, jlong context, jobjectArray stream_names,
     jlongArray packets);

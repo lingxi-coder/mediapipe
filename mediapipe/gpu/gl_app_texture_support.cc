@@ -55,10 +55,14 @@ absl::StatusOr<GpuBuffer> WrapExternalGlTexture(
     const GpuResources& gpu_resources, GLenum target, GLuint name, int width,
     int height, GpuBufferFormat format,
     GlTextureBuffer::DeletionCallback release_callback,
-    WrapExternalGlTextureSyncMode sync_mode) {
+    WrapExternalGlTextureSyncMode sync_mode,
+    const std::array<float, 16>* texture_transform) {
   auto& gl_context = gpu_resources.gl_context();
   auto buffer = GlTextureBuffer::Wrap(target, name, width, height, format,
                                       gl_context, release_callback);
+  if (texture_transform != nullptr) {
+    buffer->SetTextureTransform(*texture_transform);
+  }
 
   if (sync_mode == WrapExternalGlTextureSyncMode::kNoSync) {
     return GpuBuffer(std::move(buffer));

@@ -136,7 +136,8 @@ absl::StatusOr<GpuBuffer> WrapExternalGlTexture(
     const GpuResources& gpu_resources, GLenum target, GLuint name, int width,
     int height, GpuBufferFormat format,
     GlTextureBuffer::DeletionCallback release_callback,
-    WrapExternalGlTextureSyncMode sync_mode);
+    WrapExternalGlTextureSyncMode sync_mode,
+    const std::array<float, 16>* texture_transform = nullptr);
 
 }  // namespace mediapipe
 

@@ -16,6 +16,7 @@
 #define MEDIAPIPE_FRAMEWORK_FORMATS_TENSOR_H_
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
@@ -222,6 +223,19 @@ class Tensor {
   };
   using CpuReadView = CpuView<const void>;
   CpuReadView GetCpuReadView() const;
+
+  // Publishes externally owned, contiguous CPU data on an unwritten tensor.
+  // The pointer must be aligned for the tensor's element type and cover bytes()
+  // bytes. Its owner is retained until the tensor is destroyed or replaced.
+  // Callers that require padding past the logical data need their own storage.
+  void SetReadOnlyCpuBuffer(std::shared_ptr<const void> buffer);
+  bool has_read_only_cpu_buffer() const {
+    return read_only_cpu_buffer_ != nullptr;
+  }
+
+  // Copies into CPU-accessible storage without staging a GLES buffer in a CPU
+  // tensor. The destination must have room for bytes() bytes.
+  absl::Status CopyToCpuBuffer(void* destination, size_t capacity) const;
   using CpuWriteView = CpuView<void>;
   CpuWriteView GetCpuWriteView(
       uint64_t source_location_hash =
@@ -478,7 +492,16 @@ class Tensor {
   //    memory barriers are currentlyh NOT manged by the Tensor class and must
   //    be handled externally.
   OpenGlBufferView GetOpenGlBufferReadView() const;
+  enum class OpenGlBufferStorage { kDefault, kPreferAHardwareBuffer };
   OpenGlBufferView GetOpenGlBufferWriteView(
+      uint64_t source_location_hash =
+          tensor_internal::FnvHash64(builtin_FILE(), builtin_LINE())) const {
+    return GetOpenGlBufferWriteView(OpenGlBufferStorage::kDefault,
+                                    source_location_hash);
+  }
+  // Uses Android hardware storage when the GL driver can import it as an SSBO.
+  OpenGlBufferView GetOpenGlBufferWriteView(
+      OpenGlBufferStorage storage,
       uint64_t source_location_hash =
           tensor_internal::FnvHash64(builtin_FILE(), builtin_LINE())) const;
 #endif  // MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
@@ -569,6 +592,9 @@ class Tensor {
   void Move(Tensor*);
   absl::Status Invalidate();
   absl::Status ReadBackGpuToCpu() const;
+#if MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
+  absl::Status ReadBackOpenGlBuffer(void* destination) const;
+#endif
   // Returns a CPU buffer handle of the tensor. view_mutex_ must be held during
   // the function call and the lifetime of the returned handle.
   CpuBufferHandle<const void> AcquireCpuBufferHandle() const;
@@ -595,6 +621,7 @@ class Tensor {
   mutable absl::Mutex view_mutex_;
 
   mutable void* cpu_buffer_ = nullptr;
+  mutable std::shared_ptr<const void> read_only_cpu_buffer_;
   // Co-owned CPU buffer pool (null when pooling disabled). Mirrors the AHWB
   // hardware_buffer_pool_ pattern so the pool outlives this Tensor's buffer.
   std::shared_ptr<CpuBufferPool> cpu_buffer_pool_;

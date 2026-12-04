@@ -15,6 +15,8 @@
 #ifndef MEDIAPIPE_GPU_EGL_SURFACE_HOLDER_H_
 #define MEDIAPIPE_GPU_EGL_SURFACE_HOLDER_H_
 
+#include <atomic>
+
 #include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"    // from @com_google_absl
 #include "mediapipe/gpu/gl_base.h"
@@ -35,6 +37,8 @@ struct EglSurfaceHolder {
   EGLSurface surface ABSL_GUARDED_BY(mutex) = EGL_NO_SURFACE;
   // True if MediaPipe created the surface and is responsible for destroying it.
   bool owned ABSL_GUARDED_BY(mutex) = false;
+  // The UI can stop new draws while the owner drains an in-flight swap.
+  std::atomic<bool> rendering_enabled{true};
   // Vertical flip of the surface, useful for conversion between coordinate
   // systems with top-left v.s. bottom-left origins.
   bool flip_y = false;

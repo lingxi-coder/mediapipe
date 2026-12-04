@@ -229,6 +229,12 @@ JNIEXPORT jlong JNICALL GRAPH_METHOD(nativeAddSurfaceOutput)(
   return mediapipe_graph->AddSurfaceOutput(output_stream_name);
 }
 
+JNIEXPORT jlong JNICALL GRAPH_METHOD(nativeCreateSurfaceOutput)(
+    JNIEnv* env, jobject thiz, jlong context, jstring side_packet_name) {
+  auto* graph = reinterpret_cast<mediapipe::android::Graph*>(context);
+  return graph->CreateSurfaceOutput(JStringToStdString(env, side_packet_name));
+}
+
 JNIEXPORT void JNICALL GRAPH_METHOD(nativeRunGraphUntilClose)(
     JNIEnv* env, jobject thiz, jlong context, jobjectArray stream_names,
     jlongArray packets) {

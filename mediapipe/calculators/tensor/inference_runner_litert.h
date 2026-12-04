@@ -170,6 +170,11 @@ class InferenceRunnerLiteRt : public InferenceRunner {
     // LiteRT tensor buffers for the input and output tensors.
     std::vector<litert::TensorBuffer> litert_inputs;
     std::vector<litert::TensorBuffer> litert_outputs;
+    std::vector<std::shared_ptr<litert::TensorBuffer>> shared_outputs;
+    size_t input_copies = 0;
+    size_t output_copies = 0;
+    size_t shared_inputs = 0;
+    size_t published_outputs = 0;
   };
 
 #if MEDIAPIPE_TENSOR_USE_AHWB
@@ -192,7 +197,7 @@ class InferenceRunnerLiteRt : public InferenceRunner {
 #endif  // __EMSCRIPTEN__
       std::shared_ptr<mediapipe::GlContext> gl_context,
       api2::Packet<TfLiteModelPtr> model_packet,
-      std::unique_ptr<litert::Environment> environment,
+      std::shared_ptr<litert::Environment> environment,
       std::unique_ptr<litert::CompiledModel> compiled_model, bool run_async,
       bool enable_dynamic_resize, bool has_dynamic_dimension, bool use_npu,
       bool release_model_packet, int signature_index,
@@ -239,6 +244,14 @@ class InferenceRunnerLiteRt : public InferenceRunner {
   absl::StatusOr<litert::TensorBuffer> CreateAhwbOutputTensorBufferFromMpTensor(
       const Tensor& mp_output_tensor,
       const litert::RankedTensorType& tensor_type, InferenceRunContext& ctx);
+
+  // Wraps the existing GLES storage without creating a CPU tensor.
+  absl::StatusOr<litert::TensorBuffer> BindDmaBufInput(
+      const Tensor& tensor, const litert::RankedTensorType& tensor_type,
+      size_t size, InferenceRunContext& ctx);
+  struct DmaBufInput;
+  std::vector<std::unique_ptr<DmaBufInput>> dma_buf_inputs_;
+  bool dma_buf_import_failed_ = false;
 #endif  // MEDIAPIPE_TENSOR_USE_AHWB
 
 #if MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
@@ -348,11 +361,10 @@ class InferenceRunnerLiteRt : public InferenceRunner {
   absl::StatusOr<std::optional<litert::TensorBuffer>> TryGetFeedbackBuffer(
       bool is_input, int tensor_index, absl::string_view tensor_name) const;
 
-  // Copies data from LiteRT managed output buffers to MP tensors. This is
-  // required for buffer types that don't support zero-copy with MP tensors.
-  absl::Status CopyLiteRtManagedOutputBuffersToMpTensors(
-      std::vector<litert::TensorBuffer>& output_buffers,
-      std::vector<Tensor>& mp_output_tensors);
+  // Publishes shared NPU output storage or copies managed buffers to the
+  // corresponding MediaPipe tensors.
+  absl::Status PublishOutputBuffers(InferenceRunContext& ctx,
+                                    std::vector<Tensor>& mp_output_tensors);
 
   // Converts channels on CPU if needed.
   absl::StatusOr<const Tensor*> ConvertTensorChannelsIfNeeded(
@@ -387,7 +399,7 @@ class InferenceRunnerLiteRt : public InferenceRunner {
   // Inference runner must own the model packet. LiteRt doesn't take ownership
   // of the model.
   api2::Packet<TfLiteModelPtr> model_packet_;
-  std::unique_ptr<litert::Environment> environment_;
+  std::shared_ptr<litert::Environment> environment_;
   std::unique_ptr<litert::CompiledModel> compiled_model_;
   bool run_async_ = false;
 
@@ -402,6 +414,8 @@ class InferenceRunnerLiteRt : public InferenceRunner {
 
   // Whether the NPU delegate is used
   bool use_npu_ = false;
+  bool zero_copy_io_ = false;
+  bool profile_io_ = false;
 
   // Whether any input or output tensor only gets its real shape at runtime
   // (dynamic -1 input dims with resize enabled, or rank-0 declared outputs).
@@ -436,6 +450,9 @@ class InferenceRunnerLiteRt : public InferenceRunner {
   // avoid reallocating them for each run.
   std::vector<std::optional<litert::TensorBuffer>> managed_input_buffers_;
   std::vector<std::optional<litert::TensorBuffer>> managed_output_buffers_;
+  // A slot can be reused once the downstream tensor releases its lease.
+  std::vector<std::vector<std::shared_ptr<litert::TensorBuffer>>>
+      shared_output_buffers_;
 
   // Precomputed buffer requirements for the default signature's input tensors.
   std::vector<litert::TensorBufferRequirements>
