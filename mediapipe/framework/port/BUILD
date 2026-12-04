@@ -24,6 +24,15 @@ package(
     features = ["-parse_headers"],
 )
 
+cc_library(
+    name = "android_trace_section",
+    hdrs = ["android_trace_section.h"],
+    linkopts = select({
+        "//mediapipe:android": ["-landroid"],
+        "//conditions:default": [],
+    }),
+)
+
 #TODO : remove from OSS.
 config_setting(
     name = "use_mediapipe_threadpool",

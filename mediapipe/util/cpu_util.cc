@@ -68,14 +68,20 @@ absl::StatusOr<uint64_t> GetCpuMaxFrequency(int cpu) {
   }
 }
 
-std::set<int> InferLowerOrHigherCoreIds(bool lower) {
+std::vector<std::pair<int, uint64_t>> ReadCpuFrequencies() {
   std::vector<std::pair<int, uint64_t>> cpu_freq_pairs;
-  for (int cpu = 0; cpu < NumCPUCores(); ++cpu) {
+  const int num_cores = NumCPUCores();
+  for (int cpu = 0; cpu < num_cores; ++cpu) {
     auto freq_or_status = GetCpuMaxFrequency(cpu);
     if (freq_or_status.ok()) {
       cpu_freq_pairs.push_back({cpu, freq_or_status.value()});
     }
   }
+  return cpu_freq_pairs;
+}
+
+std::set<int> InferLowerOrHigherCoreIds(bool lower) {
+  auto cpu_freq_pairs = ReadCpuFrequencies();
   if (cpu_freq_pairs.empty()) {
     return {};
   }
@@ -124,6 +130,24 @@ std::set<int> InferLowerCoreIds() {
 
 std::set<int> InferHigherCoreIds() {
   return InferLowerOrHigherCoreIds(/* lower= */ false);
+}
+
+std::set<int> InferPerformanceCoreIds() {
+  const auto frequencies = ReadCpuFrequencies();
+  if (frequencies.empty()) {
+    return {};
+  }
+  const uint64_t lowest = absl::c_min_element(
+      frequencies, [](const auto& a, const auto& b) {
+        return a.second < b.second;
+      })->second;
+  std::set<int> performance_cores;
+  for (const auto& [cpu, frequency] : frequencies) {
+    if (frequency > lowest) {
+      performance_cores.insert(cpu);
+    }
+  }
+  return performance_cores;
 }
 
 }  // namespace mediapipe.
