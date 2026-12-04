@@ -30,6 +30,12 @@ iou_distance(const std::vector<std::shared_ptr<Track>> &tracks,
 CostMatrix iou_distance(const std::vector<std::shared_ptr<Track>> &tracks,
                         const std::vector<std::shared_ptr<Track>> &detections);
 
+// Builds score-fused IoU costs for motion-only association in one pass.
+CostMatrix iou_distance_with_scores(
+        const std::vector<std::shared_ptr<Track>> &tracks,
+        const std::vector<std::shared_ptr<Track>> &detections,
+        float max_iou_distance);
+
 
 /**
  * @brief Calculate the embedding distance between tracks and detections and create a mask for the cost matrix

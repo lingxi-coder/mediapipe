@@ -6,11 +6,13 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <vector>
 
 /** Column-reduction and reduction transfer for a dense cost matrix.
  */
-int_t _ccrrt_dense(const uint_t n, cost_t *cost[], int_t *free_rows, int_t *x,
-                   int_t *y, cost_t *v)
+int_t _ccrrt_dense(const uint_t n, const cost_t *const cost[], int_t *free_rows, int_t *x,
+                   int_t *y, cost_t *v, uint_t distinct_rows,
+                   uint_t distinct_cols)
 {
     int_t n_free_rows;
     boolean *unique;
@@ -21,9 +23,11 @@ int_t _ccrrt_dense(const uint_t n, cost_t *cost[], int_t *free_rows, int_t *x,
         v[i] = LARGE;
         y[i] = 0;
     }
-    for (uint_t i = 0; i < n; i++)
+    // Padded rows and columns repeat. The strict comparison keeps the first
+    // minimum, so their first representatives give the same column reduction.
+    for (uint_t i = 0; i < distinct_rows; i++)
     {
-        for (uint_t j = 0; j < n; j++)
+        for (uint_t j = 0; j < distinct_cols; j++)
         {
             const cost_t c = cost[i][j];
             if (c < v[j])
@@ -34,6 +38,11 @@ int_t _ccrrt_dense(const uint_t n, cost_t *cost[], int_t *free_rows, int_t *x,
             PRINTF("i=%d, j=%d, c[i,j]=%f, v[j]=%f y[j]=%d\n", i, j, c, v[j],
                    y[j]);
         }
+    }
+    for (uint_t j = distinct_cols; j < n; ++j)
+    {
+        v[j] = v[distinct_cols - 1];
+        y[j] = y[distinct_cols - 1];
     }
     PRINT_COST_ARRAY(v, n);
     PRINT_INDEX_ARRAY(y, n);
@@ -77,7 +86,7 @@ int_t _ccrrt_dense(const uint_t n, cost_t *cost[], int_t *free_rows, int_t *x,
 
 /** Augmenting row reduction for a dense cost matrix.
  */
-int_t _carr_dense(const uint_t n, cost_t *cost[], const uint_t n_free_rows,
+int_t _carr_dense(const uint_t n, const cost_t *const cost[], const uint_t n_free_rows,
                   int_t *free_rows, int_t *x, int_t *y, cost_t *v)
 {
     uint_t current = 0;
@@ -179,7 +188,7 @@ uint_t _find_dense(const uint_t n, uint_t lo, cost_t *d, int_t *cols, int_t *y)
 
 // Scan all columns in TODO starting from arbitrary column in SCAN
 // and try to decrease d of the TODO columns using the SCAN column.
-int_t _scan_dense(const uint_t n, cost_t *cost[], uint_t *plo, uint_t *phi,
+int_t _scan_dense(const uint_t n, const cost_t *const cost[], uint_t *plo, uint_t *phi,
                   cost_t *d, int_t *cols, int_t *pred, int_t *y, cost_t *v)
 {
     uint_t lo = *plo;
@@ -223,18 +232,12 @@ int_t _scan_dense(const uint_t n, cost_t *cost[], uint_t *plo, uint_t *phi,
  *
  * \return The closest free column index.
  */
-int_t find_path_dense(const uint_t n, cost_t *cost[], const int_t start_i,
-                      int_t *y, cost_t *v, int_t *pred)
+int_t find_path_dense(const uint_t n, const cost_t *const cost[], const int_t start_i,
+                      int_t *y, cost_t *v, int_t *pred, int_t *cols, cost_t *d)
 {
     uint_t lo = 0, hi = 0;
     int_t final_j = -1;
     uint_t n_ready = 0;
-    int_t *cols;
-    cost_t *d;
-
-    NEW(cols, int_t, n);
-    NEW(d, cost_t, n);
-
     for (uint_t i = 0; i < n; i++)
     {
         cols[i] = i;
@@ -279,21 +282,17 @@ int_t find_path_dense(const uint_t n, cost_t *cost[], const int_t start_i,
         }
     }
 
-    FREE(cols);
-    FREE(d);
-
     return final_j;
 }
 
 
 /** Augment for a dense cost matrix.
  */
-int_t _ca_dense(const uint_t n, cost_t *cost[], const uint_t n_free_rows,
+int_t _ca_dense(const uint_t n, const cost_t *const cost[], const uint_t n_free_rows,
                 int_t *free_rows, int_t *x, int_t *y, cost_t *v)
 {
-    int_t *pred;
-
-    NEW(pred, int_t, n);
+    std::vector<int_t> pred(n), cols(n);
+    std::vector<cost_t> d(n);
 
     for (int_t *pfree_i = free_rows; pfree_i < free_rows + n_free_rows;
          pfree_i++)
@@ -302,7 +301,8 @@ int_t _ca_dense(const uint_t n, cost_t *cost[], const uint_t n_free_rows,
         uint_t k = 0;
 
         PRINTF("looking at free_i=%d\n", *pfree_i);
-        j = find_path_dense(n, cost, *pfree_i, y, v, pred);
+        j = find_path_dense(n, cost, *pfree_i, y, v, pred.data(), cols.data(),
+                            d.data());
         ASSERT(j >= 0);
         ASSERT(j < n);
         while (i != *pfree_i)
@@ -318,14 +318,14 @@ int_t _ca_dense(const uint_t n, cost_t *cost[], const uint_t n_free_rows,
             if (k >= n) { ASSERT(FALSE); }
         }
     }
-    FREE(pred);
     return 0;
 }
 
 
 /** Solve dense sparse LAP.
  */
-int lapjv_internal(const uint_t n, cost_t *cost[], int_t *x, int_t *y)
+int lapjv_internal(const uint_t n, const cost_t *const cost[], int_t *x, int_t *y,
+                   uint_t distinct_rows, uint_t distinct_cols)
 {
     int ret;
     int_t *free_rows;
@@ -333,7 +333,8 @@ int lapjv_internal(const uint_t n, cost_t *cost[], int_t *x, int_t *y)
 
     NEW(free_rows, int_t, n);
     NEW(v, cost_t, n);
-    ret = _ccrrt_dense(n, cost, free_rows, x, y, v);
+    ret = _ccrrt_dense(n, cost, free_rows, x, y, v, distinct_rows,
+                       distinct_cols);
     int i = 0;
     while (ret > 0 && i < 2)
     {

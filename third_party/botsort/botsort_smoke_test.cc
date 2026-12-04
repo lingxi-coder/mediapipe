@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cmath>
+#include <memory>
 #include <set>
 #include <thread>
 #include <vector>
@@ -21,9 +23,61 @@
 #include "GlobalMotionCompensation.h"
 #include "TrackerParams.h"
 #include "gtest/gtest.h"
+#include "matching.h"
 #include "opencv2/core.hpp"
+#include "utils.h"
 
 namespace {
+
+TEST(BotsortSmokeTest, PaddedAssignmentPreservesTiesAndThresholdEdges) {
+  CostMatrix costs(3, 4);
+  costs << 0.1F, 0.1F, 0.9F, 0.5F, 0.1F, 0.1F, 0.5F, 0.9F, 0.9F, 0.9F,
+      0.5F, 0.9F;
+
+  const auto at_threshold = linear_assignment(costs, 0.5F);
+  EXPECT_EQ(at_threshold.matches,
+            (std::vector<MatchData>{{0, 1}, {1, 0}, {2, 2}}));
+  EXPECT_TRUE(at_threshold.unmatched_track_indices.empty());
+  EXPECT_EQ(at_threshold.unmatched_det_indices, (std::vector<int>{3}));
+
+  const auto below_threshold =
+      linear_assignment(costs, std::nextafter(0.5F, 0.0F));
+  EXPECT_EQ(below_threshold.matches, (std::vector<MatchData>{{0, 1}, {1, 0}}));
+  EXPECT_EQ(below_threshold.unmatched_track_indices, (std::vector<int>{2}));
+  EXPECT_EQ(below_threshold.unmatched_det_indices, (std::vector<int>{2, 3}));
+}
+
+TEST(BotsortSmokeTest, SquareAssignmentReturnsTheChosenColumnsAndCost) {
+  CostMatrix costs(2, 2);
+  costs << 0.8F, 0.1F, 0.2F, 0.9F;
+  std::vector<int> rows, cols;
+  const double cost = lapjv(costs, rows, cols);
+  EXPECT_EQ(rows, (std::vector<int>{1, 0}));
+  EXPECT_EQ(cols, (std::vector<int>{1, 0}));
+  EXPECT_DOUBLE_EQ(cost, static_cast<double>(costs(0, 1)) + costs(1, 0));
+}
+
+TEST(BotsortSmokeTest, FusedMotionCostsMatchTheOriginalProximityMask) {
+  const std::vector<std::shared_ptr<Track>> tracks{
+      std::make_shared<Track>(std::vector<float>{0, 0, 30, 30}, 0.9F, 0),
+      std::make_shared<Track>(std::vector<float>{16, 0, 30, 30}, 0.8F, 1)};
+  const std::vector<std::shared_ptr<Track>> detections{
+      std::make_shared<Track>(std::vector<float>{0, 0, 30, 30}, 0.9F, 0),
+      std::make_shared<Track>(std::vector<float>{8, 0, 30, 30}, 0.65F, 1),
+      std::make_shared<Track>(std::vector<float>{60, 0, 30, 30}, 0.2F, 0)};
+  const float boundary = 1.0F - iou(tracks[0]->tlwh(), detections[1]->tlwh());
+  for (const float threshold : {std::nextafter(boundary, 0.0F), boundary,
+                                std::nextafter(boundary, 1.0F)}) {
+    auto [cost, mask] = iou_distance(tracks, detections, threshold);
+    fuse_score(cost, detections);
+    CostMatrix empty_embedding;
+    const CostMatrix expected =
+        fuse_iou_with_emb(cost, empty_embedding, mask, empty_embedding);
+    const CostMatrix actual =
+        iou_distance_with_scores(tracks, detections, threshold);
+    EXPECT_TRUE((actual.array() == expected.array()).all());
+  }
+}
 
 TrackerParams TestParams() {
   TrackerParams params;

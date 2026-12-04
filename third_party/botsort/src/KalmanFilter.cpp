@@ -50,8 +50,7 @@ KFDataStateSpace KalmanFilter::init(const DetVec &measurement) const
 void KalmanFilter::predict(KFStateSpaceVec &mean,
                            KFStateSpaceMatrix &covariance)
 {
-    Eigen::VectorXf std_combined;
-    std_combined.resize(KALMAN_STATE_SPACE_DIM);
+    Eigen::Matrix<float, KALMAN_STATE_SPACE_DIM, 1> std_combined;
     std_combined << mean(2), mean(3), mean(2), mean(3), mean(2), mean(3),
             mean(2), mean(3);
     std_combined.head<4>().array() *= _std_weight_position;

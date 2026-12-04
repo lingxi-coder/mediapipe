@@ -2,6 +2,7 @@
 
 #include <optional>
 #include <unordered_set>
+#include <utility>
 
 #include <opencv2/imgproc.hpp>
 
@@ -10,6 +11,7 @@
 // .ini config loaders live in the *Params.cpp stubs (never executed).
 #include "matching.h"
 #include "profiler.h"
+#include "utils.h"
 
 namespace
 {
@@ -181,45 +183,45 @@ BoTSORT::_track_observed(const std::vector<Detection> &detections,
     detections_low_conf.reserve(detections.size()),
             detections_high_conf.reserve(detections.size());
 
-    std::vector<Detection> sanitized_detections = detections;
-    if (!detections.empty())
+    std::vector<Detection> gmc_detections;
+    if (_gmc_enabled)
+        gmc_detections.reserve(detections.size());
+    for (Detection detection: detections)
     {
-        for (Detection &detection: sanitized_detections)
+        detection.bbox_tlwh.x = std::max(0.0f, detection.bbox_tlwh.x);
+        detection.bbox_tlwh.y = std::max(0.0f, detection.bbox_tlwh.y);
+        detection.bbox_tlwh.width =
+                std::min(static_cast<float>(frame_size.width - 1),
+                         detection.bbox_tlwh.width);
+        detection.bbox_tlwh.height =
+                std::min(static_cast<float>(frame_size.height - 1),
+                         detection.bbox_tlwh.height);
+        if (_gmc_enabled)
+            gmc_detections.push_back(detection);
+
+        if (!(detection.confidence > _track_low_thresh))
+            continue;
+
+        std::vector<float> tlwh = {
+                detection.bbox_tlwh.x, detection.bbox_tlwh.y,
+                detection.bbox_tlwh.width, detection.bbox_tlwh.height};
+        std::shared_ptr<Track> tracklet;
+        if (_reid_enabled)
         {
-            detection.bbox_tlwh.x = std::max(0.0f, detection.bbox_tlwh.x);
-            detection.bbox_tlwh.y = std::max(0.0f, detection.bbox_tlwh.y);
-            detection.bbox_tlwh.width =
-                    std::min(static_cast<float>(frame_size.width - 1),
-                             detection.bbox_tlwh.width);
-            detection.bbox_tlwh.height =
-                    std::min(static_cast<float>(frame_size.height - 1),
-                             detection.bbox_tlwh.height);
-
-            std::shared_ptr<Track> tracklet;
-            std::vector<float> tlwh = {
-                    detection.bbox_tlwh.x, detection.bbox_tlwh.y,
-                    detection.bbox_tlwh.width, detection.bbox_tlwh.height};
-
-            if (detection.confidence > _track_low_thresh)
-            {
-                if (_reid_enabled)
-                {
-                    FeatureVector embedding =
-                            _extract_features(*frame, detection.bbox_tlwh);
-                    tracklet = std::make_shared<Track>(
-                            tlwh, detection.confidence, detection.class_id,
-                            embedding);
-                }
-                else
-                    tracklet = std::make_shared<Track>(
-                            tlwh, detection.confidence, detection.class_id);
-
-                if (detection.confidence >= _track_high_thresh)
-                    detections_high_conf.push_back(tracklet);
-                else
-                    detections_low_conf.push_back(tracklet);
-            }
+            FeatureVector embedding =
+                    _extract_features(*frame, detection.bbox_tlwh);
+            tracklet = std::make_shared<Track>(
+                    std::move(tlwh), detection.confidence, detection.class_id,
+                    embedding);
         }
+        else
+            tracklet = std::make_shared<Track>(
+                    std::move(tlwh), detection.confidence, detection.class_id);
+
+        if (detection.confidence >= _track_high_thresh)
+            detections_high_conf.push_back(std::move(tracklet));
+        else
+            detections_low_conf.push_back(std::move(tracklet));
     }
 
     // The shared prediction helper owns the tracked/unconfirmed partition so
@@ -227,38 +229,15 @@ BoTSORT::_track_observed(const std::vector<Detection> &detections,
     std::vector<std::shared_ptr<Track>> unconfirmed_tracks;
     ////////////////// Apply KF predict and GMC before running association algorithm //////////////////
     std::vector<std::shared_ptr<Track>> tracks_pool;
-    _predict_tracks(frame, sanitized_detections, &tracks_pool,
+    _predict_tracks(frame, gmc_detections, &tracks_pool,
                     &unconfirmed_tracks);
     ////////////////// Apply KF predict and GMC before running association algorithm //////////////////
 
 
     ////////////////// ASSOCIATION ALGORITHM STARTS HERE //////////////////
     ////////////////// First association, with high score detection boxes //////////////////
-    // Find IoU distance between all tracked tracks and high confidence detections
-    CostMatrix iou_dists, raw_emd_dist, iou_dists_mask_1st_association,
-            emd_dist_mask_1st_association;
-
-    std::tie(iou_dists, iou_dists_mask_1st_association) =
-            iou_distance(tracks_pool, detections_high_conf, _proximity_thresh);
-    fuse_score(iou_dists,
-               detections_high_conf);// Fuse the score with IoU distance
-
-    if (_reid_enabled)
-    {
-        // If re-ID is enabled, find the embedding distance between all tracked tracks and high confidence detections
-        std::tie(raw_emd_dist, emd_dist_mask_1st_association) =
-                embedding_distance(tracks_pool, detections_high_conf,
-                                   _appearance_thresh,
-                                   _reid_model->get_distance_metric());
-        fuse_motion(*_kalman_filter, raw_emd_dist, tracks_pool,
-                    detections_high_conf,
-                    _lambda);// Fuse the motion with embedding distance
-    }
-
-    // Fuse the IoU distance and embedding distance to get the final distance matrix
-    CostMatrix distances_first_association = fuse_iou_with_emb(
-            iou_dists, raw_emd_dist, iou_dists_mask_1st_association,
-            emd_dist_mask_1st_association);
+    CostMatrix distances_first_association =
+            _association_distances(tracks_pool, detections_high_conf);
 
     // Perform linear assignment on the final distance matrix, LAPJV algorithm is used here
     AssociationData first_associations =
@@ -366,33 +345,8 @@ BoTSORT::_track_observed(const std::vector<Detection> &detections,
         unmatched_detections_after_1st_association.push_back(detection);
     }
 
-    //Find IoU distance between unconfirmed tracks and high confidence detections left after the first association
-    CostMatrix iou_dists_unconfirmed, raw_emd_dist_unconfirmed,
-            iou_dists_mask_unconfirmed, emd_dist_mask_unconfirmed;
-
-    std::tie(iou_dists_unconfirmed, iou_dists_mask_unconfirmed) = iou_distance(
-            unconfirmed_tracks, unmatched_detections_after_1st_association,
-            _proximity_thresh);
-    fuse_score(iou_dists_unconfirmed,
-               unmatched_detections_after_1st_association);
-
-    if (_reid_enabled)
-    {
-        // Find embedding distance between unconfirmed tracks and high confidence detections left after the first association
-        std::tie(raw_emd_dist_unconfirmed, emd_dist_mask_unconfirmed) =
-                embedding_distance(unconfirmed_tracks,
-                                   unmatched_detections_after_1st_association,
-                                   _appearance_thresh,
-                                   _reid_model->get_distance_metric());
-        fuse_motion(*_kalman_filter, raw_emd_dist_unconfirmed,
-                    unconfirmed_tracks,
-                    unmatched_detections_after_1st_association, _lambda);
-    }
-
-    // Fuse the IoU distance and the embedding distance
-    CostMatrix distances_unconfirmed = fuse_iou_with_emb(
-            iou_dists_unconfirmed, raw_emd_dist_unconfirmed,
-            iou_dists_mask_unconfirmed, emd_dist_mask_unconfirmed);
+    CostMatrix distances_unconfirmed = _association_distances(
+            unconfirmed_tracks, unmatched_detections_after_1st_association);
 
     // Perform linear assignment on the distance matrix, LAPJV algorithm is used here
     AssociationData unconfirmed_associations =
@@ -477,12 +431,15 @@ BoTSORT::_track_observed(const std::vector<Detection> &detections,
     _lost_tracks = _remove_from_list(_lost_tracks, _tracked_tracks);
     _lost_tracks = _remove_from_list(_lost_tracks, removed_tracks);
 
-    std::vector<std::shared_ptr<Track>> tracked_tracks_cleaned,
-            lost_tracks_cleaned;
-    _remove_duplicate_tracks(tracked_tracks_cleaned, lost_tracks_cleaned,
-                             _tracked_tracks, _lost_tracks);
-    _tracked_tracks = tracked_tracks_cleaned,
-    _lost_tracks = lost_tracks_cleaned;
+    if (!_tracked_tracks.empty() && !_lost_tracks.empty())
+    {
+        std::vector<std::shared_ptr<Track>> tracked_tracks_cleaned,
+                lost_tracks_cleaned;
+        _remove_duplicate_tracks(tracked_tracks_cleaned, lost_tracks_cleaned,
+                                 _tracked_tracks, _lost_tracks);
+        _tracked_tracks = std::move(tracked_tracks_cleaned);
+        _lost_tracks = std::move(lost_tracks_cleaned);
+    }
     ////////////////// Clean up the track lists //////////////////
 
 
@@ -501,12 +458,31 @@ BoTSORT::_track_observed(const std::vector<Detection> &detections,
 }
 
 
+CostMatrix BoTSORT::_association_distances(
+        const std::vector<std::shared_ptr<Track>> &tracks,
+        const std::vector<std::shared_ptr<Track>> &detections) const
+{
+    if (!_reid_enabled)
+        return iou_distance_with_scores(tracks, detections, _proximity_thresh);
+
+    auto [iou_dists, iou_mask] = iou_distance(tracks, detections,
+                                             _proximity_thresh);
+    fuse_score(iou_dists, detections);
+    auto [embedding_dists, embedding_mask] = embedding_distance(
+            tracks, detections, _appearance_thresh,
+            _reid_model->get_distance_metric());
+    fuse_motion(*_kalman_filter, embedding_dists, tracks, detections, _lambda);
+    return fuse_iou_with_emb(iou_dists, embedding_dists, iou_mask,
+                            embedding_mask);
+}
+
+
 bool BoTSORT::_center_is_observed(
         const std::shared_ptr<Track> &track,
         const std::vector<cv::Rect> &observed_rois,
         const cv::Size &frame_size)
 {
-    const std::vector<float> tlwh = track->get_tlwh();
+    const auto &tlwh = track->tlwh();
     if (tlwh.size() < 4)
         return false;
     float center_x = tlwh[0] + tlwh[2] / 2.0F;
@@ -629,22 +605,23 @@ std::vector<std::shared_ptr<Track>>
 BoTSORT::_merge_track_lists(std::vector<std::shared_ptr<Track>> &tracks_list_a,
                             std::vector<std::shared_ptr<Track>> &tracks_list_b)
 {
-    std::map<int, bool> exists;
+    if (tracks_list_b.empty())
+        return tracks_list_a;
+    std::unordered_set<int> exists;
+    exists.reserve(tracks_list_a.size() + tracks_list_b.size());
     std::vector<std::shared_ptr<Track>> merged_tracks_list;
+    merged_tracks_list.reserve(tracks_list_a.size() + tracks_list_b.size());
 
     for (const std::shared_ptr<Track> &track: tracks_list_a)
     {
-        exists[track->track_id] = true;
+        exists.insert(track->track_id);
         merged_tracks_list.push_back(track);
     }
 
     for (const std::shared_ptr<Track> &track: tracks_list_b)
     {
-        if (exists.find(track->track_id) == exists.end())
-        {
-            exists[track->track_id] = true;
+        if (exists.insert(track->track_id).second)
             merged_tracks_list.push_back(track);
-        }
     }
 
     return merged_tracks_list;
@@ -655,12 +632,16 @@ std::vector<std::shared_ptr<Track>> BoTSORT::_remove_from_list(
         std::vector<std::shared_ptr<Track>> &tracks_list,
         std::vector<std::shared_ptr<Track>> &tracks_to_remove)
 {
-    std::map<int, bool> exists;
+    if (tracks_to_remove.empty() || tracks_list.empty())
+        return tracks_list;
+    std::unordered_set<int> exists;
+    exists.reserve(tracks_to_remove.size());
     std::vector<std::shared_ptr<Track>> new_tracks_list;
+    new_tracks_list.reserve(tracks_list.size());
 
     for (const std::shared_ptr<Track> &track: tracks_to_remove)
     {
-        exists[track->track_id] = true;
+        exists.insert(track->track_id);
     }
 
     for (const std::shared_ptr<Track> &track: tracks_list)
@@ -681,47 +662,41 @@ void BoTSORT::_remove_duplicate_tracks(
         std::vector<std::shared_ptr<Track>> &tracks_list_a,
         std::vector<std::shared_ptr<Track>> &tracks_list_b)
 {
-    CostMatrix iou_dists = iou_distance(tracks_list_a, tracks_list_b);
-
-    std::unordered_set<size_t> dup_a, dup_b;
-    for (Eigen::Index i = 0; i < iou_dists.rows(); i++)
+    std::vector<uint8_t> dup_a(tracks_list_a.size()), dup_b(tracks_list_b.size());
+    for (size_t i = 0; i < tracks_list_a.size(); ++i)
     {
-        for (Eigen::Index j = 0; j < iou_dists.cols(); j++)
+        const Track &a = *tracks_list_a[i];
+        const int time_a = static_cast<int>(a.frame_id - a.start_frame);
+        for (size_t j = 0; j < tracks_list_b.size(); ++j)
         {
-            if (iou_dists(i, j) < 0.15)
+            const Track &b = *tracks_list_b[j];
+            const float distance = 1.0F - iou(a.tlwh(), b.tlwh());
+            if (distance < 0.15)
             {
-                int time_a = static_cast<int>(tracks_list_a[i]->frame_id -
-                                              tracks_list_a[i]->start_frame);
-                int time_b = static_cast<int>(tracks_list_b[j]->frame_id -
-                                              tracks_list_b[j]->start_frame);
-
+                const int time_b = static_cast<int>(b.frame_id - b.start_frame);
                 // We make an assumption that the longer trajectory is the correct one
                 if (time_a > time_b)
-                {
-                    dup_b.insert(
-                            j);// In list b, track with index j is a duplicate
-                }
+                    dup_b[j] = true;
                 else
-                {
-                    dup_a.insert(
-                            i);// In list a, track with index i is a duplicate
-                }
+                    dup_a[i] = true;
             }
         }
     }
 
     // Remove duplicates from the lists
+    result_tracks_a.reserve(tracks_list_a.size());
     for (size_t i = 0; i < tracks_list_a.size(); i++)
     {
-        if (dup_a.find(i) == dup_a.end())
+        if (!dup_a[i])
         {
             result_tracks_a.push_back(tracks_list_a[i]);
         }
     }
 
+    result_tracks_b.reserve(tracks_list_b.size());
     for (size_t i = 0; i < tracks_list_b.size(); i++)
     {
-        if (dup_b.find(i) == dup_b.end())
+        if (!dup_b[i])
         {
             result_tracks_b.push_back(tracks_list_b[i]);
         }

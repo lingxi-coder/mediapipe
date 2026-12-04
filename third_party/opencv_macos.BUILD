@@ -76,7 +76,7 @@ cc_library(
             paths.join(PREFIX, "lib/libkleidicv.a"),
             paths.join(PREFIX, "lib/libkleidicv_hal.a"),
             paths.join(PREFIX, "lib/libkleidicv_thread.a"),
-            // Keep the OpenCV DNN dylib out of the framework process.
+            # Keep the OpenCV DNN dylib out of the framework process.
             paths.join(PREFIX, "lib/libopencv_optflow.a"),
             paths.join(PREFIX, "lib/libopencv_videoio.dylib"),
         ],

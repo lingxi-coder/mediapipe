@@ -62,6 +62,28 @@ CostMatrix iou_distance(const std::vector<std::shared_ptr<Track>> &tracks,
     return cost_matrix;
 }
 
+CostMatrix iou_distance_with_scores(
+        const std::vector<std::shared_ptr<Track>> &tracks,
+        const std::vector<std::shared_ptr<Track>> &detections,
+        float max_iou_distance)
+{
+    CostMatrix costs(tracks.size(), detections.size());
+    for (Eigen::Index j = 0; j < costs.cols(); ++j)
+    {
+        const auto &box = detections[j]->tlwh();
+        const float score = detections[j]->get_score();
+        for (Eigen::Index i = 0; i < costs.rows(); ++i)
+        {
+            // Proximity is checked against the distance before score fusion.
+            const float distance = 1.0F - iou(tracks[i]->tlwh(), box);
+            costs(i, j) = distance > max_iou_distance
+                                  ? 1.0F
+                                  : 1.0F - ((1.0F - distance) * score);
+        }
+    }
+    return costs;
+}
+
 std::tuple<CostMatrix, CostMatrix>
 embedding_distance(const std::vector<std::shared_ptr<Track>> &tracks,
                    const std::vector<std::shared_ptr<Track>> &detections,
@@ -254,7 +276,7 @@ AssociationData linear_assignment(CostMatrix &cost_matrix, float thresh)
     }
 
     std::vector<int> rowsol, colsol;
-    double total_cost = lapjv(cost_matrix, rowsol, colsol, true, thresh);
+    lapjv(cost_matrix, rowsol, colsol, true, thresh, /*return_cost=*/false);
 
     for (int i = 0; i < rowsol.size(); i++)
     {

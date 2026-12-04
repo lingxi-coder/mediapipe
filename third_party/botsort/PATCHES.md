@@ -59,3 +59,13 @@ grep -rn "Motion-only build:" third_party/botsort/
    call (which requires OpenCV `highgui` and drags in macOS Cocoa). The match
    visualization image is still built; the display call was replaced with
    `(void) matches_img;`.
+
+6. **`src/utils.cpp` and `src/lapjv.cpp`** — build the LAPJV input in one
+   allocation, share identical dummy rows, and reuse augmenting-path scratch
+   arrays. Column reduction examines the first occurrence of each repeated
+   padding row and column to retain the original tie order.
+
+7. **`src/BoTSORT.cpp`, `src/matching.cpp`, and `src/KalmanFilter.cpp`** — fuse
+   IoU, score, and proximity in one pass for motion-only association. Reduce
+   temporary allocations in detection preparation, Kalman prediction, and
+   track-list maintenance.

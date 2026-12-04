@@ -74,6 +74,7 @@ typedef enum fp_t
     FP_DYNAMIC = 3
 } fp_t;
 
-extern int_t lapjv_internal(const uint_t n, cost_t *cost[], int_t *x, int_t *y);
+extern int_t lapjv_internal(uint_t n, const cost_t *const cost[], int_t *x, int_t *y,
+                            uint_t distinct_rows, uint_t distinct_cols);
 
 #endif// LAPJV_H

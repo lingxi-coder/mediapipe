@@ -123,6 +123,9 @@ private:
     std::vector<std::shared_ptr<Track>> _track_observed(
             const std::vector<Detection> &detections, const cv::Size &frame_size,
             const std::vector<cv::Rect> &observed_rois, const cv::Mat *frame);
+    CostMatrix _association_distances(
+            const std::vector<std::shared_ptr<Track>> &tracks,
+            const std::vector<std::shared_ptr<Track>> &detections) const;
     void _predict_tracks(
             const cv::Mat *frame, const std::vector<Detection> &detections,
             std::vector<std::shared_ptr<Track>> *tracks_pool,

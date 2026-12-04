@@ -243,7 +243,7 @@ class BotsortTrackingCalculator : public Node {
     std::vector<Detection> out;
     out.reserve(tracks.size());
     for (const std::shared_ptr<Track>& t : tracks) {
-      const std::vector<float> tlwh = t->get_tlwh();
+      const auto& tlwh = t->tlwh();
       Detection det;
       det.add_score(t->get_score());
       det.add_label_id(static_cast<int>(t->get_class_id()));
