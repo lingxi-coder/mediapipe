@@ -36,6 +36,12 @@
 #include "mediapipe/gpu/gl_context.h"
 #include "mediapipe/gpu/gl_context_internal.h"
 
+#if defined(__ANDROID__)
+#include <EGL/eglext.h>
+
+#include "absl/strings/str_split.h"  // from @com_google_absl
+#endif  // defined(__ANDROID__)
+
 #ifndef EGL_OPENGL_ES3_BIT_KHR
 #define EGL_OPENGL_ES3_BIT_KHR 0x00000040
 #endif
@@ -220,13 +226,19 @@ GlContext::StatusOrGlContext GlContext::Create(std::nullptr_t nullp,
 
 GlContext::StatusOrGlContext GlContext::Create(const GlContext& share_context,
                                                bool create_thread) {
+  return Create(share_context, create_thread, /*prefer_high_priority=*/false);
+}
+
+GlContext::StatusOrGlContext GlContext::Create(const GlContext& share_context,
+                                               bool create_thread,
+                                               bool prefer_high_priority) {
   std::shared_ptr<GlContext> context(new GlContext());
-  if (share_context.display_ != EGL_NO_DISPLAY) {
-    ABSL_RETURN_IF_ERROR(
-        context->CreateContext(share_context.display_, share_context.context_));
-  } else {
-    ABSL_RETURN_IF_ERROR(context->CreateContext(share_context.context_));
+  EGLDisplay display = share_context.display_;
+  if (display == EGL_NO_DISPLAY) {
+    ABSL_ASSIGN_OR_RETURN(display, GetInitializedEglDisplay());
   }
+  ABSL_RETURN_IF_ERROR(context->CreateContext(display, share_context.context_,
+                                              prefer_high_priority));
   ABSL_RETURN_IF_ERROR(context->FinishInitialization(create_thread));
   return std::move(context);
 }
@@ -248,8 +260,9 @@ GlContext::StatusOrGlContext GlContext::CreateForDeviceUuid(
   return std::move(context);
 }
 
-absl::Status GlContext::CreateContextInternal(EGLContext share_context,
-                                              int gl_version) {
+absl::Status GlContext::CreateContextInternal(
+    EGLContext share_context, int gl_version,
+    [[maybe_unused]] bool prefer_high_priority) {
   ABSL_CHECK(gl_version == 2 || gl_version == 3);
 
   const EGLint config_attr[] = {
@@ -294,7 +307,43 @@ absl::Status GlContext::CreateContextInternal(EGLContext share_context,
       // clang-format on
   };
 
-  context_ = eglCreateContext(display_, config_, share_context, context_attr);
+#if defined(__ANDROID__)
+  if (prefer_high_priority) {
+    const char* extensions = eglQueryString(display_, EGL_EXTENSIONS);
+    bool priority_supported = false;
+    if (extensions != nullptr) {
+      for (absl::string_view extension : absl::StrSplit(extensions, ' ')) {
+        if (extension == "EGL_IMG_context_priority") {
+          priority_supported = true;
+          break;
+        }
+      }
+    }
+    if (priority_supported) {
+      const EGLint priority_attr[] = {
+          EGL_CONTEXT_CLIENT_VERSION, gl_version,
+          EGL_CONTEXT_PRIORITY_LEVEL_IMG, EGL_CONTEXT_PRIORITY_HIGH_IMG,
+          EGL_NONE};
+      context_ =
+          eglCreateContext(display_, config_, share_context, priority_attr);
+      EGLint granted_priority = 0;
+      if (context_ != EGL_NO_CONTEXT) {
+        eglQueryContext(display_, context_, EGL_CONTEXT_PRIORITY_LEVEL_IMG,
+                        &granted_priority);
+      }
+      eglGetError();
+      ABSL_LOG(INFO) << "EGL high context priority: "
+                     << (granted_priority == EGL_CONTEXT_PRIORITY_HIGH_IMG
+                             ? "granted"
+                             : "unavailable");
+    } else {
+      ABSL_LOG(INFO) << "EGL high context priority: unsupported";
+    }
+  }
+#endif  // defined(__ANDROID__)
+  if (context_ == EGL_NO_CONTEXT) {
+    context_ = eglCreateContext(display_, config_, share_context, context_attr);
+  }
   int error = eglGetError();
   RET_CHECK(context_ != EGL_NO_CONTEXT)
       << "Could not create GLES " << gl_version << " context; "
@@ -324,14 +373,15 @@ absl::Status GlContext::CreateContextForDeviceUuid(
 }
 
 absl::Status GlContext::CreateContext(EGLDisplay display,
-                                      EGLContext share_context) {
+                                      EGLContext share_context,
+                                      bool prefer_high_priority) {
   display_ = display;
-  auto status = CreateContextInternal(share_context, 3);
+  auto status = CreateContextInternal(share_context, 3, prefer_high_priority);
   if (!status.ok()) {
     ABSL_LOG(WARNING) << "Creating a context with OpenGL ES 3 failed: "
                       << status;
     ABSL_LOG(WARNING) << "Fall back on OpenGL ES 2.";
-    status = CreateContextInternal(share_context, 2);
+    status = CreateContextInternal(share_context, 2, prefer_high_priority);
   }
   ABSL_RETURN_IF_ERROR(status);
 

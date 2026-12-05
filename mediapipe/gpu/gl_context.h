@@ -172,6 +172,11 @@ class GlContext : public std::enable_shared_from_this<GlContext> {
                                   bool create_thread);
   static StatusOrGlContext Create(PlatformGlContext share_context,
                                   bool create_thread);
+#if !defined(__EMSCRIPTEN__) && HAS_EGL
+  static StatusOrGlContext Create(const GlContext& share_context,
+                                  bool create_thread,
+                                  bool prefer_high_priority);
+#endif  // !defined(__EMSCRIPTEN__) && HAS_EGL
 #if HAS_EAGL
   static StatusOrGlContext Create(EAGLSharegroup* sharegroup,
                                   bool create_thread);
@@ -364,10 +369,12 @@ class GlContext : public std::enable_shared_from_this<GlContext> {
   EmscriptenWebGLContextAttributes attrs_;
 #elif HAS_EGL
   absl::Status CreateContext(EGLContext share_context);
-  absl::Status CreateContext(EGLDisplay display, EGLContext share_context);
+  absl::Status CreateContext(EGLDisplay display, EGLContext share_context,
+                             bool prefer_high_priority = false);
   absl::Status CreateContextForDeviceUuid(absl::Span<const uint8_t> device_uuid,
                                           EGLContext share_context);
-  absl::Status CreateContextInternal(EGLContext share_context, int gl_version);
+  absl::Status CreateContextInternal(EGLContext share_context, int gl_version,
+                                     bool prefer_high_priority);
 
   EGLDisplay display_ = EGL_NO_DISPLAY;
   EGLConfig config_;
