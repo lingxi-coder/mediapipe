@@ -24,4 +24,8 @@ message GlContextOptions {
   }
 
   optional string gl_context_name = 1;
+
+  // Request high GPU priority for this named context on Android EGL. Nodes
+  // sharing one context must request the same priority.
+  optional bool prefer_high_priority = 2;
 }

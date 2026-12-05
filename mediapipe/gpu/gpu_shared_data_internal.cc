@@ -202,6 +202,7 @@ absl::Status GpuResources::PrepareGpuNode(CalculatorNode* node) {
   std::string node_id = node->GetCalculatorState().NodeName();
   std::string node_type = node->GetCalculatorState().CalculatorType();
   std::string context_key;
+  bool prefer_high_priority = false;
 
 #ifndef __EMSCRIPTEN__
   // TODO Allow calculators to request a separate context.
@@ -213,7 +214,11 @@ absl::Status GpuResources::PrepareGpuNode(CalculatorNode* node) {
   const auto& options =
       node->GetCalculatorState().Options<mediapipe::GlContextOptions>();
   if (options.has_gl_context_name() && !options.gl_context_name().empty()) {
-    context_key = absl::StrCat("user:", options.gl_context_name());
+#if defined(__ANDROID__)
+    prefer_high_priority = options.prefer_high_priority();
+#endif  // defined(__ANDROID__)
+    context_key = absl::StrCat(prefer_high_priority ? "high:" : "user:",
+                               options.gl_context_name());
   } else if (gets_own_context) {
     context_key = absl::StrCat("auto:", node_type);
   } else if (kGlCalculatorShareContext) {
@@ -227,8 +232,9 @@ absl::Status GpuResources::PrepareGpuNode(CalculatorNode* node) {
 #endif  // !__EMSCRIPTEN__
   node_key_[node_id] = context_key;
 
-  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<GlContext> context,
-                        GetOrCreateGlContext(context_key));
+  ABSL_ASSIGN_OR_RETURN(
+      std::shared_ptr<GlContext> context,
+      GetOrCreateGlContext(context_key, prefer_high_priority));
 
   if (kGlContextUseDedicatedThread) {
     const std::string executor_name =
@@ -261,14 +267,19 @@ const std::shared_ptr<GlContext>& GpuResources::gl_context(
 }
 
 GlContext::StatusOrGlContext GpuResources::GetOrCreateGlContext(
-    const std::string& key) {
+    const std::string& key, [[maybe_unused]] bool prefer_high_priority) {
   auto it = gl_key_context_->find(key);
   if (it == gl_key_context_->end()) {
-    ABSL_ASSIGN_OR_RETURN(
-        std::shared_ptr<GlContext> new_context,
-        GlContext::Create(*gl_key_context_->at(SharedContextKey()),
-                          kGlContextUseDedicatedThread));
-    it = gl_key_context_->emplace(key, new_context).first;
+    const auto& shared_context = *gl_key_context_->at(SharedContextKey());
+#if defined(__ANDROID__)
+    auto new_context = GlContext::Create(
+        shared_context, kGlContextUseDedicatedThread, prefer_high_priority);
+#else
+    auto new_context =
+        GlContext::Create(shared_context, kGlContextUseDedicatedThread);
+#endif  // defined(__ANDROID__)
+    ABSL_ASSIGN_OR_RETURN(auto context, std::move(new_context));
+    it = gl_key_context_->emplace(key, std::move(context)).first;
 #if MEDIAPIPE_GPU_BUFFER_USE_CV_PIXEL_BUFFER
     texture_caches_->RegisterTextureCache(it->second->cv_texture_cache());
 #endif  // MEDIAPIPE_GPU_BUFFER_USE_CV_PIXEL_BUFFER

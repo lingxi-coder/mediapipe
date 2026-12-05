@@ -99,7 +99,8 @@ class GpuResources {
   explicit GpuResources(std::shared_ptr<GlContext> gl_context,
                         const MultiPoolOptions* gpu_buffer_pool_options);
 
-  GlContext::StatusOrGlContext GetOrCreateGlContext(const std::string& key);
+  GlContext::StatusOrGlContext GetOrCreateGlContext(const std::string& key,
+                                                   bool prefer_high_priority);
   const std::string& ContextKey(const std::string& canonical_node_name);
 
   std::map<std::string, std::string> node_key_;
