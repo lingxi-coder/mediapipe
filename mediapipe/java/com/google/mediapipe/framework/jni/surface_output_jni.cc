@@ -34,8 +34,6 @@
 #include "mediapipe/java/com/google/mediapipe/framework/jni/jni_util.h"
 #include "mediapipe/java/com/google/mediapipe/framework/jni/surface_output_jni.h"
 
-// TODO: CHECK in JNI does not work. Raise exception instead.
-
 namespace {
 mediapipe::EglSurfaceHolder* GetSurfaceHolder(jlong packet) {
   return mediapipe::android::Graph::GetPacketFromHandle(packet)
@@ -63,11 +61,20 @@ JNIEXPORT void JNICALL MEDIAPIPE_SURFACE_OUTPUT_METHOD(
   surface_holder->update_presentation_time = update_presentation_time;
 }
 
+JNIEXPORT void JNICALL MEDIAPIPE_SURFACE_OUTPUT_METHOD(nativeStopRendering)(
+    JNIEnv* env, jobject thiz, jlong packet) {
+  GetSurfaceHolder(packet)->rendering_enabled = false;
+}
+
 JNIEXPORT void JNICALL MEDIAPIPE_SURFACE_OUTPUT_METHOD(nativeSetSurface)(
     JNIEnv* env, jobject thiz, jlong context, jlong packet, jobject surface) {
 #ifdef __ANDROID__
   mediapipe::GlContext* gl_context = GetGlContext(context);
-  ABSL_CHECK(gl_context) << "GPU shared data not created";
+  if (!gl_context) {
+    mediapipe::android::ThrowIfError(
+        env, absl::InternalError("GPU shared data not created"));
+    return;
+  }
   mediapipe::EglSurfaceHolder* surface_holder = GetSurfaceHolder(packet);
 
   // ANativeWindow_fromSurface must not be called on the GL thread, it is a
@@ -75,6 +82,13 @@ JNIEXPORT void JNICALL MEDIAPIPE_SURFACE_OUTPUT_METHOD(nativeSetSurface)(
   ANativeWindow* window = nullptr;
   if (surface) {
     window = ANativeWindow_fromSurface(env, surface);
+    if (!window) {
+      mediapipe::android::ThrowIfError(
+          env, absl::InvalidArgumentError(
+                   "ANativeWindow_fromSurface returned null. The Surface may "
+                   "be invalid or destroyed."));
+      return;
+    }
   }
 
   auto status = gl_context->Run(
@@ -94,6 +108,10 @@ JNIEXPORT void JNICALL MEDIAPIPE_SURFACE_OUTPUT_METHOD(nativeSetSurface)(
                                       surface_holder->surface))
               << "eglDestroySurface failed:" << eglGetError();
         }
+        ++surface_holder->generation;
+        surface_holder->surface = EGL_NO_SURFACE;
+        surface_holder->owned = false;
+        surface_holder->rendering_enabled = false;
         EGLSurface egl_surface = EGL_NO_SURFACE;
         if (surface) {
           EGLint surface_attr[] = {EGL_NONE};
@@ -106,14 +124,16 @@ JNIEXPORT void JNICALL MEDIAPIPE_SURFACE_OUTPUT_METHOD(nativeSetSurface)(
         }
         surface_holder->surface = egl_surface;
         surface_holder->owned = egl_surface != EGL_NO_SURFACE;
+        surface_holder->rendering_enabled = egl_surface != EGL_NO_SURFACE;
         return absl::OkStatus();
       });
-  ABSL_CHECK_OK(status);
 
   if (window) {
     VLOG(2) << "releasing window";
     ANativeWindow_release(window);
   }
+
+  mediapipe::android::ThrowIfError(env, status);
 #else
   ABSL_LOG(FATAL) << "setSurface is only supported on Android";
 #endif  // __ANDROID__
@@ -122,7 +142,11 @@ JNIEXPORT void JNICALL MEDIAPIPE_SURFACE_OUTPUT_METHOD(nativeSetSurface)(
 JNIEXPORT void JNICALL MEDIAPIPE_SURFACE_OUTPUT_METHOD(nativeSetEglSurface)(
     JNIEnv* env, jobject thiz, jlong context, jlong packet, jlong surface) {
   mediapipe::GlContext* gl_context = GetGlContext(context);
-  ABSL_CHECK(gl_context) << "GPU shared data not created";
+  if (!gl_context) {
+    mediapipe::android::ThrowIfError(
+        env, absl::InternalError("GPU shared data not created"));
+    return;
+  }
   auto egl_surface = reinterpret_cast<EGLSurface>(surface);
   mediapipe::EglSurfaceHolder* surface_holder = GetSurfaceHolder(packet);
   EGLSurface old_surface = EGL_NO_SURFACE;
@@ -132,15 +156,18 @@ JNIEXPORT void JNICALL MEDIAPIPE_SURFACE_OUTPUT_METHOD(nativeSetEglSurface)(
     if (surface_holder->owned) {
       old_surface = surface_holder->surface;
     }
+    ++surface_holder->generation;
     surface_holder->surface = egl_surface;
     surface_holder->owned = false;
+    surface_holder->rendering_enabled = egl_surface != EGL_NO_SURFACE;
   }
 
   if (old_surface != EGL_NO_SURFACE) {
-    ABSL_CHECK_OK(gl_context->Run([gl_context, old_surface]() -> absl::Status {
+    auto status = gl_context->Run([gl_context, old_surface]() -> absl::Status {
       RET_CHECK(eglDestroySurface(gl_context->egl_display(), old_surface))
           << "eglDestroySurface failed:" << eglGetError();
       return absl::OkStatus();
-    }));
+    });
+    mediapipe::android::ThrowIfError(env, status);
   }
 }

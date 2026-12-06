@@ -73,10 +73,16 @@ public class SurfaceOutput {
    * different output, first call {@code setSurface(null)} on the old output.
    *
    * @param surface The surface to connect. Can be {@code null}.
+   * @throws MediaPipeException if the surface cannot be connected or window creation fails.
    */
   public void setSurface(@Nullable Object surface) {
     nativeSetSurface(
         mediapipeGraph.getNativeHandle(), surfaceHolderPacket.getNativeHandle(), surface);
+  }
+
+  /** Stops new draws immediately. Call {@link #setSurface(Object)} to detach the window. */
+  public void stopRendering() {
+    nativeStopRendering(surfaceHolderPacket.getNativeHandle());
   }
 
   /**
@@ -88,6 +94,7 @@ public class SurfaceOutput {
    * EGL_BAD_MATCH}.
    *
    * @param nativeEglSurface Native handle to the egl surface.
+   * @throws MediaPipeException if the surface cannot be connected.
    */
   public void setEglSurface(long nativeEglSurface) {
     nativeSetEglSurface(
@@ -99,6 +106,8 @@ public class SurfaceOutput {
   private native void nativeSetUpdatePresentationTime(long nativePacket, boolean updateTimestamp);
 
   private native void nativeSetSurface(long nativeContext, long nativePacket, Object surface);
+
+  private native void nativeStopRendering(long nativePacket);
 
   private native void nativeSetEglSurface(
       long nativeContext, long nativePacket, long nativeEglSurface);

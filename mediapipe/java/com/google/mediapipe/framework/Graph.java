@@ -157,6 +157,16 @@ public class Graph {
     return getCalculatorGraphConfig(ProtoUtil.getExtensionRegistry());
   }
 
+  /** Expands the registered subgraphs in a config without initializing a graph. */
+  public static CalculatorGraphConfig expandSubgraphs(
+      CalculatorGraphConfig config, ExtensionRegistryLite registry) {
+    try {
+      return CalculatorGraphConfig.parseFrom(nativeExpandSubgraphs(config.toByteArray()), registry);
+    } catch (InvalidProtocolBufferException e) {
+      throw new IllegalStateException("Couldn't parse the expanded calculator graph", e);
+    }
+  }
+
   /**
    * Adds a {@link PacketCallback} to the context for callback during graph running.
    *
@@ -225,6 +235,14 @@ public class Graph {
     // TODO: check if graph is loaded.
     return new SurfaceOutput(
         this, Packet.create(nativeAddSurfaceOutput(nativeGraphHandle, streamName)));
+  }
+
+  /** Supplies a window to a Surface holder side packet declared by the graph. */
+  public synchronized SurfaceOutput createSurfaceOutput(String sidePacketName) {
+    Preconditions.checkState(nativeGraphHandle != 0 && !startRunningGraphCalled);
+    long handle = nativeCreateSurfaceOutput(nativeGraphHandle, sidePacketName);
+    Preconditions.checkState(handle != 0, "Unable to create Surface holder: %s", sidePacketName);
+    return new SurfaceOutput(this, Packet.create(handle));
   }
 
   /**
@@ -641,6 +659,7 @@ public class Graph {
       boolean observeTimestampBounds);
 
   private native long nativeAddSurfaceOutput(long context, String streamName);
+  private native long nativeCreateSurfaceOutput(long context, String sidePacketName);
 
   private native void nativeLoadBinaryGraph(long context, String path);
 
@@ -653,6 +672,8 @@ public class Graph {
   private native void nativeSetGraphOptions(long context, byte[] data);
 
   private native byte[] nativeGetCalculatorGraphConfig(long context);
+
+  private static native byte[] nativeExpandSubgraphs(byte[] config);
 
   private native void nativeRunGraphUntilClose(long context, String[] streamNames, long[] packets);
 

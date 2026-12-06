@@ -21,8 +21,9 @@
 #include <string>
 #include <vector>
 
-#include "absl/status/status.h"
+#include "absl/status/status.h"  // from @com_google_absl
 #include "mediapipe/framework/calculator_framework.h"
+#include "mediapipe/framework/tool/subgraph_expansion.h"
 #include "mediapipe/java/com/google/mediapipe/framework/jni/graph.h"
 #include "mediapipe/java/com/google/mediapipe/framework/jni/jni_util.h"
 
@@ -31,6 +32,16 @@ using mediapipe::android::JStringToStdString;
 using mediapipe::android::ThrowIfError;
 
 namespace {
+jbyteArray SerializeConfig(JNIEnv* env, const mediapipe::CalculatorGraphConfig& graph) {
+  const std::string data = graph.SerializeAsString();
+  jbyteArray bytes = env->NewByteArray(data.size());
+  if (bytes) {
+    env->SetByteArrayRegion(bytes, 0, data.size(),
+                            reinterpret_cast<const jbyte*>(data.data()));
+  }
+  return bytes;
+}
+
 absl::Status AddSidePacketsIntoGraph(mediapipe::android::Graph* mediapipe_graph,
                                      JNIEnv* env, jobjectArray stream_names,
                                      jlongArray packets) {
@@ -160,16 +171,23 @@ JNIEXPORT jbyteArray JNICALL GRAPH_METHOD(nativeGetCalculatorGraphConfig)(
   mediapipe::android::Graph* mediapipe_graph =
       reinterpret_cast<mediapipe::android::Graph*>(context);
   auto graph = mediapipe_graph->GetCalculatorGraphConfig();
-  if (graph.IsInitialized()) {
-    int size = graph.ByteSize();
-    char* buffer = new char[size];
-    graph.SerializeToArray(buffer, size);
-    jbyteArray byteArray = env->NewByteArray(size);
-    env->SetByteArrayRegion(byteArray, 0, size,
-                            reinterpret_cast<jbyte*>(buffer));
-    return byteArray;
+  return graph.IsInitialized() ? SerializeConfig(env, graph) : nullptr;
+}
+
+JNIEXPORT jbyteArray JNICALL GRAPH_METHOD(nativeExpandSubgraphs)(
+    JNIEnv* env, jclass clazz, jbyteArray data) {
+  const jsize size = env->GetArrayLength(data);
+  jbyte* bytes = env->GetByteArrayElements(data, nullptr);
+  if (bytes == nullptr) return nullptr;
+  mediapipe::CalculatorGraphConfig config;
+  const bool parsed = config.ParseFromArray(bytes, size);
+  env->ReleaseByteArrayElements(data, bytes, JNI_ABORT);
+  if (!parsed) {
+    ThrowIfError(env, absl::InvalidArgumentError("Couldn't parse the calculator graph"));
+    return nullptr;
   }
-  return nullptr;
+  if (ThrowIfError(env, mediapipe::tool::ExpandSubgraphs(&config))) return nullptr;
+  return SerializeConfig(env, config);
 }
 
 JNIEXPORT void JNICALL
@@ -227,6 +245,12 @@ JNIEXPORT jlong JNICALL GRAPH_METHOD(nativeAddSurfaceOutput)(
   std::string output_stream_name = JStringToStdString(env, stream_name);
 
   return mediapipe_graph->AddSurfaceOutput(output_stream_name);
+}
+
+JNIEXPORT jlong JNICALL GRAPH_METHOD(nativeCreateSurfaceOutput)(
+    JNIEnv* env, jobject thiz, jlong context, jstring side_packet_name) {
+  auto* graph = reinterpret_cast<mediapipe::android::Graph*>(context);
+  return graph->CreateSurfaceOutput(JStringToStdString(env, side_packet_name));
 }
 
 JNIEXPORT void JNICALL GRAPH_METHOD(nativeRunGraphUntilClose)(
