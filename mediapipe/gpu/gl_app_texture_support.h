@@ -15,6 +15,7 @@
 #ifndef MEDIAPIPE_GPU_GL_APP_TEXTURE_SUPPORT_H_
 #define MEDIAPIPE_GPU_GL_APP_TEXTURE_SUPPORT_H_
 
+#include <array>
 #include <memory>
 
 #include "absl/status/status.h"
@@ -136,7 +137,8 @@ absl::StatusOr<GpuBuffer> WrapExternalGlTexture(
     const GpuResources& gpu_resources, GLenum target, GLuint name, int width,
     int height, GpuBufferFormat format,
     GlTextureBuffer::DeletionCallback release_callback,
-    WrapExternalGlTextureSyncMode sync_mode);
+    WrapExternalGlTextureSyncMode sync_mode,
+    const std::array<float, 16>* texture_transform = nullptr);
 
 }  // namespace mediapipe
 

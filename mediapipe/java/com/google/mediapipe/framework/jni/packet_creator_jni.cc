@@ -16,6 +16,7 @@
 
 #include <jni.h>
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -91,7 +92,7 @@ absl::StatusOr<WrapExternalGlTextureSyncMode> ParseSyncMode(jint sync_mode) {
 absl::StatusOr<mediapipe::GpuBuffer> CreateGpuBuffer(
     JNIEnv* env, jobject thiz, jlong context, jint name, jint width,
     jint height, jint format, jobject texture_release_callback,
-    jint sync_mode) {
+    jint sync_mode, const std::array<float, 16>* texture_transform = nullptr) {
   mediapipe::android::Graph* mediapipe_graph =
       reinterpret_cast<mediapipe::android::Graph*>(context);
   auto* gpu_resources = mediapipe_graph->GetGpuResources();
@@ -142,9 +143,13 @@ absl::StatusOr<mediapipe::GpuBuffer> CreateGpuBuffer(
   ABSL_ASSIGN_OR_RETURN(WrapExternalGlTextureSyncMode wrap_sync_mode,
                         ParseSyncMode(sync_mode));
 
-  return WrapExternalGlTexture(*gpu_resources, GL_TEXTURE_2D, name, width,
+  constexpr GLenum kExternalOes = 0x8D65;  // GL_TEXTURE_EXTERNAL_OES
+  return WrapExternalGlTexture(*gpu_resources,
+                               texture_transform ? kExternalOes : GL_TEXTURE_2D,
+                               name, width,
                                height, gpu_buffer_format,
-                               std::move(cc_callback), wrap_sync_mode);
+                               std::move(cc_callback), wrap_sync_mode,
+                               texture_transform);
 }
 #endif  // !MEDIAPIPE_DISABLE_GPU
 
@@ -490,6 +495,24 @@ JNIEXPORT jlong JNICALL PACKET_CREATOR_METHOD(nativeCreateGpuBuffer)(
   mediapipe::Packet packet =
       mediapipe::MakePacket<mediapipe::GpuBuffer>(std::move(buffer_or).value());
   return CreatePacketWithContext(context, packet);
+}
+
+JNIEXPORT jlong JNICALL PACKET_CREATOR_METHOD(nativeCreateExternalGpuBuffer)(
+    JNIEnv* env, jobject thiz, jlong context, jint name, jint width,
+    jint height, jint format, jobject texture_release_callback,
+    jint sync_mode, jfloatArray transform) {
+  if (env->GetArrayLength(transform) != 16) {
+    ThrowIfError(env, absl::InvalidArgumentError("Expected a 4-by-4 transform"));
+    return 0L;
+  }
+  std::array<float, 16> matrix;
+  env->GetFloatArrayRegion(transform, 0, matrix.size(), matrix.data());
+  if (env->ExceptionCheck()) return 0L;
+  auto buffer = CreateGpuBuffer(env, thiz, context, name, width, height, format,
+                                texture_release_callback, sync_mode, &matrix);
+  if (ThrowIfError(env, buffer.status())) return 0L;
+  return CreatePacketWithContext(
+      context, mediapipe::MakePacket<mediapipe::GpuBuffer>(*std::move(buffer)));
 }
 
 #endif  // !MEDIAPIPE_DISABLE_GPU

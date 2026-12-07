@@ -307,7 +307,8 @@ GlTextureView GlTextureBuffer::GetReadView(internal::types<GlTextureView>,
       };
 
   return GlTextureView(gl_context.get(), target(), name(), width(), height(),
-                       plane, std::move(detach), nullptr);
+                       plane, std::move(detach), nullptr,
+                       texture_transform_.get());
 }
 
 GlTextureView GlTextureBuffer::GetWriteView(internal::types<GlTextureView>,

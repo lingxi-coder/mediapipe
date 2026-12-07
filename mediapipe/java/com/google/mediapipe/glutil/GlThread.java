@@ -129,10 +129,13 @@ public class GlThread extends Thread {
 
       prepareGl();
       startedSuccessfully = true;
-    } catch (RuntimeException e) {
-      releaseGl();
-      eglManager.release();
-      throw e;
+    } catch (RuntimeException | LinkageError startupFailure) {
+      try {
+        releaseGlAndEgl();
+      } catch (RuntimeException | LinkageError releaseFailure) {
+        startupFailure.addSuppressed(releaseFailure);
+      }
+      throw startupFailure;
     } finally {
       // Always stop waitUntilReady here, even if we got an exception.
       // Otherwise the main thread may be stuck waiting.
@@ -147,10 +150,17 @@ public class GlThread extends Thread {
     } finally {
       looper = null;
 
-      releaseGl();
-      eglManager.release();
+      releaseGlAndEgl();
 
       Log.d(TAG, String.format("Stopping GL thread %s", getName()));
+    }
+  }
+
+  private void releaseGlAndEgl() {
+    try {
+      releaseGl();
+    } finally {
+      eglManager.release();
     }
   }
 

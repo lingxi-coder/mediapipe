@@ -15,8 +15,8 @@
 #ifndef MEDIAPIPE_GPU_GL_TEXTURE_VIEW_H_
 #define MEDIAPIPE_GPU_GL_TEXTURE_VIEW_H_
 
+#include <array>
 #include <functional>
-#include <memory>
 #include <utility>
 
 #include "mediapipe/gpu/gl_base.h"
@@ -42,6 +42,7 @@ class GlTextureView {
     width_ = other.width_;
     height_ = other.height_;
     plane_ = other.plane_;
+    texture_transform_ = other.texture_transform_;
     detach_ = std::exchange(other.detach_, nullptr);
     done_writing_ = std::exchange(other.done_writing_, nullptr);
     return *this;
@@ -53,6 +54,11 @@ class GlTextureView {
   GLenum target() const { return target_; }
   GLuint name() const { return name_; }
   int plane() const { return plane_; }
+  // Column-major transform from the image's normalized coordinates to the
+  // external texture's sampling coordinates.
+  const std::array<float, 16>* texture_transform() const {
+    return texture_transform_;
+  }
 
   using DetachFn = std::function<void(GlTextureView&)>;
   using DoneWritingFn = std::function<void(const GlTextureView&)>;
@@ -63,13 +69,15 @@ class GlTextureView {
   friend class GpuBufferStorageAhwb;
   GlTextureView(GlContext* context, GLenum target, GLuint name, int width,
                 int height, int plane, DetachFn detach,
-                DoneWritingFn done_writing)
+                DoneWritingFn done_writing,
+                const std::array<float, 16>* texture_transform = nullptr)
       : gl_context_(context),
         target_(target),
         name_(name),
         width_(width),
         height_(height),
         plane_(plane),
+        texture_transform_(texture_transform),
         detach_(std::move(detach)),
         done_writing_(std::move(done_writing)) {}
 
@@ -88,6 +96,7 @@ class GlTextureView {
   int width_ = 0;
   int height_ = 0;
   int plane_ = 0;
+  const std::array<float, 16>* texture_transform_ = nullptr;
   DetachFn detach_;
   mutable DoneWritingFn done_writing_;
 };

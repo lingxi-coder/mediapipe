@@ -422,6 +422,14 @@ public class PacketCreator {
    * the second argument.
    */
   public Packet createGpuBuffer(TextureFrame frame, SyncMode syncMode) {
+    float[] transform = frame.getExternalTextureTransform();
+    if (transform != null) {
+      return Packet.create(
+          nativeCreateExternalGpuBuffer(
+              mediapipeGraph.getNativeHandle(), frame.getTextureName(),
+              frame.getWidth(), frame.getHeight(), frame.getFormat(), frame,
+              SyncMode.SYNC.value, transform));
+    }
     return Packet.create(
         nativeCreateGpuBuffer(
             mediapipeGraph.getNativeHandle(),
@@ -546,6 +554,10 @@ public class PacketCreator {
       int format,
       TextureReleaseCallback releaseCallback,
       int sync);
+
+  private native long nativeCreateExternalGpuBuffer(
+      long context, int name, int width, int height, int format,
+      TextureReleaseCallback releaseCallback, int sync, float[] transform);
 
   private native long nativeCreateGpuImage(
       long context, int name, int width, int height, int format,

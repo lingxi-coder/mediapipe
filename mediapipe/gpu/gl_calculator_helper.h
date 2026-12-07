@@ -15,6 +15,7 @@
 #ifndef MEDIAPIPE_GPU_GL_CALCULATOR_HELPER_H_
 #define MEDIAPIPE_GPU_GL_CALCULATOR_HELPER_H_
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <string>
@@ -233,6 +234,9 @@ class GlTexture {
   int height() const { return view_->height(); }
   GLenum target() const { return view_->target(); }
   GLuint name() const { return view_->name(); }
+  const std::array<float, 16>* texture_transform() const {
+    return view_->texture_transform();
+  }
 
   // Returns a buffer that can be sent to another calculator.
   // & manages sync token

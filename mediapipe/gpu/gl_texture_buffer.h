@@ -19,6 +19,7 @@
 #define MEDIAPIPE_GPU_GL_TEXTURE_BUFFER_H_
 
 #include <cstddef>
+#include <array>
 #include <functional>
 #include <memory>
 
@@ -97,6 +98,9 @@ class GlTextureBuffer
   int width() const override { return width_; }
   int height() const override { return height_; }
   GpuBufferFormat format() const override { return format_; }
+  void SetTextureTransform(const std::array<float, 16>& transform) {
+    texture_transform_ = std::make_unique<std::array<float, 16>>(transform);
+  }
 
   GlTextureView GetReadView(internal::types<GlTextureView>,
                             int plane) const override;
@@ -150,6 +154,7 @@ class GlTextureBuffer
 #endif  // MEDIAPIPE_GPU_BUFFER_USE_CV_PIXEL_BUFFER
 
  private:
+  std::unique_ptr<std::array<float, 16>> texture_transform_;
   // Creates a texture of dimensions width x height and allocates space for it.
   // If data is provided, it is uploaded to the texture; otherwise, it can be
   // provided later via glTexSubImage2D.

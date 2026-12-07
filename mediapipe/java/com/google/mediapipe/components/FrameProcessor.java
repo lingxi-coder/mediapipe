@@ -31,6 +31,7 @@ import com.google.mediapipe.framework.GraphService;
 import com.google.mediapipe.framework.MediaPipeException;
 import com.google.mediapipe.framework.Packet;
 import com.google.mediapipe.framework.PacketCallback;
+import com.google.mediapipe.framework.PacketCreator;
 import com.google.mediapipe.framework.PacketGetter;
 import com.google.mediapipe.framework.SurfaceOutput;
 import com.google.mediapipe.framework.TextureFrame;
@@ -66,6 +67,7 @@ public class FrameProcessor implements TextureFrameProcessor, AudioDataProcessor
   private String videoOutputStream;
   private SurfaceOutput videoSurfaceOutput;
   private final AtomicBoolean started = new AtomicBoolean(false);
+  private final AtomicBoolean closed = new AtomicBoolean(false);
   // Input stream of audio data. Can be null.
   private String audioInputStream;
   // Output stream of audio data. Can be null.
@@ -77,6 +79,7 @@ public class FrameProcessor implements TextureFrameProcessor, AudioDataProcessor
   private double audioSampleRate;
   // Use new Image container(true), or existing GpuBuffer(false). Configure via setUseImage(bool);
   private boolean useImage = false;
+  private PacketCreator.SyncMode inputGpuBufferSyncMode = PacketCreator.SyncMode.NO_SYNC;
 
   /**
    * Constructor for video input/output.
@@ -140,6 +143,11 @@ public class FrameProcessor implements TextureFrameProcessor, AudioDataProcessor
    */
   public void setUseImage(boolean use) {
     useImage = use;
+  }
+
+  /** Sets GPU buffer synchronization for frames delivered on their producer's GL context. */
+  public void setInputGpuBufferSyncMode(PacketCreator.SyncMode syncMode) {
+    inputGpuBufferSyncMode = syncMode;
   }
 
   /**
@@ -402,22 +410,24 @@ public class FrameProcessor implements TextureFrameProcessor, AudioDataProcessor
 
   /** Closes and cleans up the graph. */
   public void close() {
-    if (started.get()) {
-      try {
-        mediapipeGraph.closeAllPacketSources();
-        mediapipeGraph.waitUntilGraphDone();
-      } catch (MediaPipeException e) {
-        // Note: errors during Process are reported at the earliest opportunity,
-        // which may be addPacket or waitUntilDone, depending on timing. For consistency,
-        // we want to always report them using the same async handler if installed.
-        if (asyncErrorListener != null) {
-          asyncErrorListener.onError(e);
-        } else {
-          // TODO: do not suppress exceptions here!
-          Log.e(TAG, "Mediapipe error: ", e);
+    if (!closed.compareAndSet(false, true)) {
+      return;
+    }
+    try {
+      if (started.get()) {
+        try {
+          mediapipeGraph.closeAllPacketSources();
+          mediapipeGraph.waitUntilGraphDone();
+        } catch (MediaPipeException e) {
+          // Process errors can arrive while adding packets or while draining.
+          if (asyncErrorListener != null) {
+            asyncErrorListener.onError(e);
+          } else {
+            Log.e(TAG, "Mediapipe error: ", e);
+          }
         }
       }
-
+    } finally {
       try {
         mediapipeGraph.tearDown();
       } catch (MediaPipeException e) {
@@ -480,7 +490,7 @@ public class FrameProcessor implements TextureFrameProcessor, AudioDataProcessor
       if (useImage) {
         imagePacket = packetCreator.createImage(frame);
       } else {
-        imagePacket = packetCreator.createGpuBuffer(frame);
+        imagePacket = packetCreator.createGpuBuffer(frame, inputGpuBufferSyncMode);
       }
       // imagePacket takes ownership of frame and will release it.
       frame = null;

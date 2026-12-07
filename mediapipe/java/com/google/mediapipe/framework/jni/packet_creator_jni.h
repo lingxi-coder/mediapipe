@@ -113,6 +113,11 @@ JNIEXPORT jlong JNICALL PACKET_CREATOR_METHOD(nativeCreateGpuBuffer)(
     JNIEnv* env, jobject thiz, jlong context, jint name, jint width,
     jint height, jint format, jobject texture_release_callback, jint sync_mode);
 
+JNIEXPORT jlong JNICALL PACKET_CREATOR_METHOD(nativeCreateExternalGpuBuffer)(
+    JNIEnv* env, jobject thiz, jlong context, jint name, jint width,
+    jint height, jint format, jobject texture_release_callback, jint sync_mode,
+    jfloatArray transform);
+
 JNIEXPORT jlong JNICALL PACKET_CREATOR_METHOD(nativeCreateFloat32Array)(
     JNIEnv* env, jobject thiz, jlong context, jfloatArray data);
 
