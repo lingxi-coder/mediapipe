@@ -62,6 +62,11 @@ std::vector<NormalizedRect> RunTiles(const std::string& options_body,
     ADD_FAILURE() << "no TILES packets emitted";
     return {};
   }
+  using Tiles = std::vector<NormalizedRect>;
+  for (size_t i = 0; i < packets.size(); ++i) {
+    EXPECT_EQ(packets[i].Timestamp(), Timestamp(i));
+    EXPECT_EQ(&packets[i].Get<Tiles>(), &packets.front().Get<Tiles>());
+  }
   return packets.back().Get<std::vector<NormalizedRect>>();
 }
 

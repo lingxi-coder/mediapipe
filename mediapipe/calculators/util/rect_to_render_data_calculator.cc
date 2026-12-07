@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "absl/log/absl_check.h"
+#include "absl/log/absl_check.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"
 #include "mediapipe/calculators/util/rect_to_render_data_calculator.pb.h"
 #include "mediapipe/framework/calculator_framework.h"
 #include "mediapipe/framework/formats/rect.pb.h"
@@ -113,6 +114,9 @@ class RectToRenderDataCalculator : public CalculatorBase {
 
  private:
   RectToRenderDataCalculatorOptions options_;
+  absl::Mutex cache_mutex_;
+  Packet cached_rects_ ABSL_GUARDED_BY(cache_mutex_);
+  Packet cached_render_data_ ABSL_GUARDED_BY(cache_mutex_);
 };
 REGISTER_CALCULATOR(RectToRenderDataCalculator);
 
@@ -157,6 +161,20 @@ absl::Status RectToRenderDataCalculator::Open(CalculatorContext* cc) {
 }
 
 absl::Status RectToRenderDataCalculator::Process(CalculatorContext* cc) {
+  const Packet* reusable_rects = nullptr;
+  if (options_.reuse_normalized_rects() && cc->Inputs().HasTag(kNormRectsTag) &&
+      !cc->Inputs().Tag(kNormRectsTag).IsEmpty()) {
+    reusable_rects = &cc->Inputs().Tag(kNormRectsTag).Value();
+    Packet cached;
+    {
+      absl::MutexLock lock(cache_mutex_);
+      if (*reusable_rects == cached_rects_) cached = cached_render_data_;
+    }
+    if (!cached.IsEmpty()) {
+      cc->Outputs().Tag(kRenderDataTag).AddPacket(cached.At(cc->InputTimestamp()));
+      return absl::OkStatus();
+    }
+  }
   auto render_data = absl::make_unique<RenderData>();
 
   if (cc->Inputs().HasTag(kNormRectTag) &&
@@ -196,9 +214,13 @@ absl::Status RectToRenderDataCalculator::Process(CalculatorContext* cc) {
     }
   }
 
-  cc->Outputs()
-      .Tag(kRenderDataTag)
-      .Add(render_data.release(), cc->InputTimestamp());
+  Packet output = Adopt(render_data.release());
+  if (reusable_rects != nullptr) {
+    absl::MutexLock lock(cache_mutex_);
+    cached_rects_ = *reusable_rects;
+    cached_render_data_ = output;
+  }
+  cc->Outputs().Tag(kRenderDataTag).AddPacket(output.At(cc->InputTimestamp()));
 
   return absl::OkStatus();
 }

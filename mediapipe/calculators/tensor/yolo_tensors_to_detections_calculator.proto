@@ -72,4 +72,13 @@ message YoloTensorsToDetectionsCalculatorOptions {
   // TensorsToDetectionsCalculatorOptions.allow_classes/ignore_classes.
   repeated int32 allow_classes = 10 [packed = true];
   repeated int32 ignore_classes = 11 [packed = true];
+
+  // Also accept five float32 channels (cx, cy, w, h, best score) followed by
+  // an int32 class-ID tensor of shape [N, A]. The model must choose the lowest
+  // class ID when scores tie. Class filters require the original score planes.
+  optional bool accept_best_class = 12 [default = false];
+
+  // Reduce dense channels-first output in the named Android GL readback
+  // context. Disable to use the existing shared-buffer mapping directly.
+  optional bool gpu_compact_output = 13 [default = true];
 }

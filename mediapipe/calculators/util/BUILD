@@ -852,6 +852,7 @@ cc_library(
         "//mediapipe/util:color_cc_proto",
         "//mediapipe/util:render_data_cc_proto",
         "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/synchronization",
     ],
     alwayslink = 1,
 )

@@ -246,5 +246,48 @@ TEST(MergeTileBoxAccumulatorTest, MissingDetectionsPacketStillCountsBatch) {
   EXPECT_EQ(rois[0].width, 100);
 }
 
+TEST(MergeTileBoxAccumulatorTest, DroppedFrameHasNoCoverageAndNextFrameRecovers) {
+  auto config = ParseTextProtoOrDie<CalculatorGraphConfig::Node>(kNodeConfig);
+  config.add_input_stream("DROPPED:dropped");
+  config.add_output_stream("REFRESH:refresh");
+  CalculatorRunner runner(config);
+  TileGeometry tile;
+  tile.x_center = .5f;
+  tile.y_center = .5f;
+  tile.width = 1.f;
+  tile.height = 1.f;
+  TensorBatchInfo info;
+  info.total_batches = 1;
+  info.valid_count = 1;
+  info.geometry = MakeGeom({tile}, 100, 100);
+  for (int timestamp : {10, 11}) {
+    info.source_frame_timestamp = timestamp;
+    runner.MutableInputs()->Tag("BATCH_INFO").packets.push_back(
+        MakePacket<TensorBatchInfo>(info).At(Timestamp(timestamp)));
+  }
+  runner.MutableInputs()->Tag("DROPPED").packets.push_back(
+      MakePacket<bool>(true).At(Timestamp(10)));
+  runner.MutableInputs()->Tag("DETECTIONS").packets.push_back(
+      MakePacket<std::vector<std::vector<Detection>>>(
+          std::vector<std::vector<Detection>>{{Box(.4f, .4f, .2f, .2f)}})
+          .At(Timestamp(11)));
+
+  MP_ASSERT_OK(runner.Run());
+  const auto& refresh = runner.Outputs().Tag("REFRESH").packets;
+  ASSERT_EQ(refresh.size(), 2);
+  EXPECT_EQ(refresh[0].Timestamp(), Timestamp(10));
+  EXPECT_FALSE(refresh[0].Get<bool>());
+  EXPECT_EQ(refresh[1].Timestamp(), Timestamp(11));
+  EXPECT_TRUE(refresh[1].Get<bool>());
+  const auto& rois = runner.Outputs().Tag("OBSERVED_ROIS").packets;
+  ASSERT_EQ(rois.size(), 2);
+  EXPECT_TRUE(rois[0].Get<std::vector<TilePixelRoi>>().empty());
+  EXPECT_EQ(rois[1].Get<std::vector<TilePixelRoi>>().size(), 1);
+  const auto& detections = runner.Outputs().Tag("DETECTIONS").packets;
+  ASSERT_EQ(detections.size(), 2);
+  EXPECT_TRUE(detections[0].Get<std::vector<Detection>>().empty());
+  EXPECT_EQ(detections[1].Get<std::vector<Detection>>().size(), 1);
+}
+
 }  // namespace
 }  // namespace mediapipe

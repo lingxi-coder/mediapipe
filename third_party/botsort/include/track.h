@@ -69,6 +69,7 @@ public:
      * @brief Get the latest detection bounding box in the format [top-left-x, top-left-y, width, height]
      */
     std::vector<float> get_tlwh() const;
+    const std::vector<float>& tlwh() const { return _tlwh; }
 
     /**
      * @brief Get the score object

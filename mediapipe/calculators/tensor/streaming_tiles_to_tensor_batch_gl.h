@@ -19,6 +19,7 @@
 
 #if MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
 
+#include <array>
 #include <memory>
 
 #include "mediapipe/calculators/tensor/image_to_tensor_converter.h"  // BorderMode
@@ -52,7 +53,8 @@ class TiledBatchGlWriter {
   // and select the same shader variants.
   static absl::StatusOr<std::unique_ptr<TiledBatchGlWriter>> Create(
       const mediapipe::GlContext& gl_context, int out_w, int out_h, int channels,
-      BorderMode border_mode, bool input_starts_at_bottom);
+      BorderMode border_mode, bool input_starts_at_bottom,
+      bool external_input = false);
 
   // sub_rect: the tile's RotatedRect over the source texture (built from the
   //   effective pixel ROI; same convention as the CPU path / image_to_tensor).
@@ -70,7 +72,8 @@ class TiledBatchGlWriter {
                             const RotatedRect& sub_rect, int tile_row,
                             float alpha, float beta,
                             tflite::gpu::gl::CommandQueue* command_queue,
-                            tflite::gpu::gl::GlBuffer* dest);
+                            tflite::gpu::gl::GlBuffer* dest,
+                            const std::array<float, 16>* texture_transform = nullptr);
 
   int out_w() const { return out_w_; }
   int out_h() const { return out_h_; }

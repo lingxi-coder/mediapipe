@@ -15,7 +15,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -60,6 +59,7 @@
 #include "tflite/delegates/gpu/gl/gl_texture.h"
 #include "tflite/delegates/gpu/gl/request_gpu_info.h"
 #elif MEDIAPIPE_METAL_ENABLED
+#import <CoreVideo/CVPixelBufferIOSurface.h>
 #import <Metal/Metal.h>
 
 #include "mediapipe/calculators/tensor/image_to_tensor_converter.h"  // BorderMode
@@ -68,7 +68,10 @@
 #include "mediapipe/framework/formats/tensor_mtl_buffer_view.h"
 #include "mediapipe/framework/port/status_macros.h"
 #include "mediapipe/gpu/MPPMetalHelper.h"
+#include "mediapipe/gpu/gpu_buffer_storage_image_frame.h"
 #include "mediapipe/gpu/gpu_service.h"
+#include "mediapipe/objc/CFHolder.h"
+#include "mediapipe/objc/util.h"
 #endif  // MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
 #endif  // !MEDIAPIPE_DISABLE_GPU
 
@@ -142,6 +145,11 @@ class StreamingTilesToTensorBatchCalculator : public Node {
   absl::Status Open(CalculatorContext* cc) override {
     options_ = cc->Options<
         mediapipe::StreamingTilesToTensorBatchCalculatorOptions>();
+    range_min_ = options_.output_range_min();
+    range_scale_ = options_.output_range_max() - range_min_;
+    RET_CHECK(std::isfinite(range_min_) && std::isfinite(range_scale_) &&
+              range_scale_ > 0)
+        << "The tile tensor output range must be finite and increasing.";
     if (kSideMeta(cc).IsConnected()) {
       meta_ = kSideMeta(cc).Get();
       if (options_.has_metadata_batch_capacity() ||
@@ -203,20 +211,22 @@ class StreamingTilesToTensorBatchCalculator : public Node {
                                        /*input_starts_at_bottom=*/false));
         return absl::OkStatus();
       }));
-      // Cache 5 (GPU tensor-buffer pool): on AHardwareBuffer-capable platforms a
-      // MemoryManager pools the batch tensors' AHWB storage and reclaims it on
-      // packet release + read-finished fence (framework-managed) — true
-      // release+fence ownership for the AHWB case. On non-AHWB GL (e.g. Linux
-      // EGL) it allocates per batch (no SSBO pool exists in the framework). The
-      // explicit GpuResourceLedger state machine (tiling_gpu_resource.h, unit
-      // tested) models the SSBO in-flight/reclaim accounting; wiring it to real
-      // SSBO reuse requires a packet-release hook and is verified on a GLES
-      // device (it is intentionally NOT gating this hot path, since a reclaim
-      // signal that never fires would wedge the pool after `capacity` frames).
+      // Hardware buffers use the MemoryManager pool. Android GL-only storage
+      // can be pooled separately by the GL context that allocates it.
       if (options_.max_gpu_tensor_buffers() > 0) {
         gpu_memory_manager_ = std::make_shared<MemoryManager>(
             TilingGpuPoolOptions(options_.max_gpu_tensor_buffers()));
       }
+      gl_buffer_storage_ = options_.prefer_ahwb()
+                               ? Tensor::OpenGlBufferStorage::kPreferAHardwareBuffer
+                               : Tensor::OpenGlBufferStorage::kDefault;
+#if defined(__ANDROID__)
+      if (options_.enable_gl_buffer_pool()) {
+        gl_buffer_storage_ = options_.prefer_ahwb()
+            ? Tensor::OpenGlBufferStorage::kPreferAHardwareBufferWithPooledFallback
+            : Tensor::OpenGlBufferStorage::kPooled;
+      }
+#endif
       gpu_zero_copy_active_ = true;
     }
 #endif  // MEDIAPIPE_STREAMING_TILES_GPU_ZERO_COPY
@@ -294,6 +304,7 @@ class StreamingTilesToTensorBatchCalculator : public Node {
     if (!gl_writer_ && !command_queue_) return absl::OkStatus();
     return gl_helper_.RunInGlContext([this]() -> absl::Status {
       gl_writer_.reset();
+      external_gl_writer_.reset();
       command_queue_.reset();
       gpu_zero_copy_active_ = false;
       return absl::OkStatus();
@@ -324,6 +335,7 @@ class StreamingTilesToTensorBatchCalculator : public Node {
                            kInImageGpu(cc).IsConnected();
 #endif
     const int tensor_channels = physical_metal_input ? 4 : C;
+    const size_t row_elements = static_cast<size_t>(H) * W * tensor_channels;
     const int frame_channels = frame.NumberOfChannels();
     int alpha_to_rgb_conversion = -1;
     if (C == 3 && frame.Format() == ImageFormat::SRGBA) {
@@ -363,7 +375,9 @@ class StreamingTilesToTensorBatchCalculator : public Node {
                     memory_manager_.get());
       auto write = tensor.GetCpuWriteView();
       float* buf = write.buffer<float>();
-      std::memset(buf, 0, sizeof(float) * N * H * W * tensor_channels);
+      const int first_padded_row = physical_metal_input ? 0 : rows;
+      std::fill(buf + first_padded_row * row_elements, buf + N * row_elements,
+                0.0f);
 
       std::shared_ptr<const TileBatchGeometry> geom =
           BuildOrGetGeometry(plan, start, rows, fw, fh, W, H, C);
@@ -390,17 +404,20 @@ class StreamingTilesToTensorBatchCalculator : public Node {
                        alpha_to_rgb_conversion);
           model_input = &rgb_workspace_;
         }
-        model_input->convertTo(f32_workspace_, CV_32FC(C), 1.0 / 255.0);
-        float* row = buf + static_cast<size_t>(r) * H * W * tensor_channels;
-        const float* pixels = f32_workspace_.ptr<float>(0);
+        float* row = buf + r * row_elements;
         if (physical_metal_input) {
           // The downstream delegate keeps its physical PHWC4 input contract
           // on a CPU fallback frame. The fourth channel remains zero-filled.
+          model_input->convertTo(f32_workspace_, CV_32FC(C),
+                                 range_scale_ / 255.0, range_min_);
+          const float* pixels = f32_workspace_.ptr<float>(0);
           for (int p = 0; p < H * W; ++p) {
             std::copy_n(pixels + p * C, C, row + p * tensor_channels);
           }
         } else {
-          std::memcpy(row, pixels, sizeof(float) * H * W * C);
+          cv::Mat tensor_row(H, W, CV_32FC(C), row);
+          model_input->convertTo(tensor_row, CV_32FC(C),
+                                 range_scale_ / 255.0, range_min_);
         }
       }
 
@@ -460,30 +477,41 @@ class StreamingTilesToTensorBatchCalculator : public Node {
 
       ABSL_RETURN_IF_ERROR(gl_helper_.RunInGlContext([&]() -> absl::Status {
         auto src = gl_helper_.CreateSourceTexture(gpu);
-        // GpuBuffer textures are 4-channel (e.g. BGRA32); GL sampling returns
-        // normalized [0,1], so alpha=1 (NOT 1/255) matches the CPU uint8/255.
+        const auto* texture_transform = src.texture_transform();
+        auto* writer = gl_writer_.get();
+        if (texture_transform) {
+          if (!external_gl_writer_) {
+            ABSL_ASSIGN_OR_RETURN(
+                external_gl_writer_,
+                TiledBatchGlWriter::Create(
+                    gl_helper_.GetGlContext(), W, H, C, BorderMode::kReplicate,
+                    /*input_starts_at_bottom=*/false, /*external_input=*/true));
+          }
+          writer = external_gl_writer_.get();
+        }
+        // GL samples normalized [0,1] directly.
         tflite::gpu::gl::GlTexture input_texture(
-            GL_TEXTURE_2D, src.name(), GL_RGBA,
+            src.target(), src.name(), GL_RGBA,
             src.width() * src.height() * 4, /*layer=*/0, /*owned=*/false);
         const tflite::gpu::HW tex_size(src.height(), src.width());
 
-        auto write_view = tensor.GetOpenGlBufferWriteView();
+        auto write_view = tensor.GetOpenGlBufferWriteView(gl_buffer_storage_);
         tflite::gpu::gl::GlBuffer dest(GL_SHADER_STORAGE_BUFFER,
                                        write_view.name(), tensor.bytes(),
                                        /*offset=*/0, /*has_ownership=*/false);
         for (int r = 0; r < rows; ++r) {
           const RotatedRect rr = RoiToRotatedRect(geom->effective_pixel_rois[r]);
-          ABSL_RETURN_IF_ERROR(gl_writer_->WriteTileRow(
-              input_texture, tex_size, rr, r, /*alpha=*/1.0f, /*beta=*/0.0f,
-              command_queue_.get(), &dest));
+          ABSL_RETURN_IF_ERROR(writer->WriteTileRow(
+              input_texture, tex_size, rr, r, range_scale_, range_min_,
+              command_queue_.get(), &dest, texture_transform));
         }
         // Clear padding rows [rows, N) on the GPU: alpha=0,beta=0 writes zeros
         // via the same shader (no GLES buffer-clear extension needed).
         const RotatedRect full = RoiToRotatedRect(TilePixelRoi{0, 0, fw, fh});
         for (int r = rows; r < N; ++r) {
-          ABSL_RETURN_IF_ERROR(gl_writer_->WriteTileRow(
+          ABSL_RETURN_IF_ERROR(writer->WriteTileRow(
               input_texture, tex_size, full, r, /*alpha=*/0.0f, /*beta=*/0.0f,
-              command_queue_.get(), &dest));
+              command_queue_.get(), &dest, texture_transform));
         }
         return absl::OkStatus();
         // write_view destructs here -> GL fence created; downstream inference's
@@ -531,9 +559,7 @@ class StreamingTilesToTensorBatchCalculator : public Node {
   // approach here works for all N at the cost of one cheap on-GPU conversion.)
   absl::Status ProcessMetal(CalculatorContext* cc) {
     const mediapipe::GpuBuffer& gpu = *kInImageGpu(cc);
-    // ImageFrame-backed RGBA32 buffers are converted to BGRA CVPixelBuffers
-    // by the storage registry. Validate the source format as well as the
-    // directly supported CVPixelBuffer formats, without admitting YUV planes.
+    // Validate the source format without admitting YUV planes.
     RET_CHECK(gpu.format() == GpuBufferFormat::kBGRA32 ||
               gpu.format() == GpuBufferFormat::kRGBA32 ||
               gpu.format() == GpuBufferFormat::kRGBAHalf64)
@@ -550,6 +576,47 @@ class StreamingTilesToTensorBatchCalculator : public Node {
     const int T = static_cast<int>(plan.tiles.size());
     const int total_batches = (T + cap - 1) / cap;
     const int64_t ts = cc->InputTimestamp().Value();
+
+    mediapipe::GpuBuffer metal_source = gpu;
+    CFHolder<CVMetalTextureRef> cv_texture;
+    id<MTLTexture> texture = nil;
+    if (T > 0) {
+      CVPixelBufferRef pixel_buffer = GetCVPixelBufferRef(gpu);
+      if (pixel_buffer == nullptr) {
+        // macOS does not register the automatic ImageFrame conversion because
+        // it would also change the storage chosen for OpenGL. Upload only
+        // frames already backed by CPU memory.
+        const auto cpu_source =
+            gpu.internal_storage<GpuBufferStorageImageFrame>();
+        if (!cpu_source) {
+          return absl::InvalidArgumentError(
+              "Metal tiled preprocessing requires a CVPixelBuffer or an "
+              "ImageFrame-backed RGBA buffer.");
+        }
+        ABSL_ASSIGN_OR_RETURN(
+            auto backing,
+            CreateCVPixelBufferCopyingImageFrame(*cpu_source->image_frame()));
+        pixel_buffer = *backing;
+        metal_source = mediapipe::GpuBuffer(std::move(backing));
+      }
+      RET_CHECK(CVPixelBufferGetIOSurface(pixel_buffer) != nullptr)
+          << "Metal tiled preprocessing requires an IOSurface-backed CVPixelBuffer";
+      @autoreleasepool {
+        cv_texture.adopt(
+            [metal_helper_ copyCVMetalTextureWithGpuBuffer:metal_source]);
+        texture = CVMetalTextureGetTexture(*cv_texture);
+        RET_CHECK(texture != nil)
+            << "failed creating MTLTexture from GpuBuffer";
+      }
+    }
+    const auto commit = [&cv_texture](id<MTLCommandBuffer> command_buffer) {
+      // Hold the CoreVideo resource until the GPU has finished sampling it.
+      const CFHolder<CVMetalTextureRef> retained_texture = cv_texture;
+      [command_buffer addCompletedHandler:^(id<MTLCommandBuffer>) {
+        (void)*retained_texture;
+      }];
+      [command_buffer commit];
+    };
 
     ++gpu_frames_;  // one program use per frame (Cache 4 reuse accounting)
     int emitted = 0;
@@ -572,10 +639,8 @@ class StreamingTilesToTensorBatchCalculator : public Node {
                       gpu_memory_manager_.get());
 
         @autoreleasepool {
-          id<MTLTexture> texture = [metal_helper_ metalTextureWithGpuBuffer:gpu];
-          RET_CHECK(texture != nil)
-              << "failed creating MTLTexture from GpuBuffer";
           id<MTLCommandBuffer> command_buffer = [metal_helper_ commandBuffer];
+          RET_CHECK(command_buffer != nil);
           const auto& write_view =
               MtlBufferView::GetWriteView(tensor, command_buffer);
           // Physical PHWC4: write the single tile (the one batch row) at row 0.
@@ -584,9 +649,9 @@ class StreamingTilesToTensorBatchCalculator : public Node {
           const RotatedRect rr =
               RoiToRotatedRect(geom->effective_pixel_rois[0]);
           ABSL_RETURN_IF_ERROR(metal_writer_->WriteTileRow(
-              texture, rr, /*tile_row=*/0, /*alpha=*/1.0f, /*beta=*/0.0f,
+              texture, rr, /*tile_row=*/0, range_scale_, range_min_,
               command_buffer, write_view.buffer()));
-          [command_buffer commit];
+          commit(command_buffer);
           // write_view destructs here -> Metal fence; downstream Metal
           // inference's read view waits on it. No CPU readback.
         }
@@ -617,19 +682,16 @@ class StreamingTilesToTensorBatchCalculator : public Node {
                       gpu_memory_manager_.get());
 
         @autoreleasepool {
-          id<MTLTexture> texture = [metal_helper_ metalTextureWithGpuBuffer:gpu];
-          RET_CHECK(texture != nil)
-              << "failed creating MTLTexture from GpuBuffer";
           id<MTLCommandBuffer> command_buffer = [metal_helper_ commandBuffer];
+          RET_CHECK(command_buffer != nil);
           const auto& write_view =
               MtlBufferView::GetWriteView(tensor, command_buffer);
-          // GpuBuffer textures are 4-channel; Metal samples them as [0,1], so
-          // alpha=1 (NOT 1/255) matches the CPU uint8/255 normalization.
+          // Metal samples normalized [0,1] directly.
           for (int r = 0; r < rows; ++r) {
             const RotatedRect rr =
                 RoiToRotatedRect(geom->effective_pixel_rois[r]);
             ABSL_RETURN_IF_ERROR(metal_writer_->WriteTileRow(
-                texture, rr, r, /*alpha=*/1.0f, /*beta=*/0.0f, command_buffer,
+                texture, rr, r, range_scale_, range_min_, command_buffer,
                 write_view.buffer()));
           }
           // Clear padding rows [rows, N): alpha=0,beta=0 writes zeros.
@@ -639,7 +701,7 @@ class StreamingTilesToTensorBatchCalculator : public Node {
                 texture, full, r, /*alpha=*/0.0f, /*beta=*/0.0f, command_buffer,
                 write_view.buffer()));
           }
-          [command_buffer commit];
+          commit(command_buffer);
           // write_view destructs at scope end -> Metal fence; downstream Metal
           // inference's read view waits on it. No CPU readback.
         }
@@ -701,7 +763,7 @@ class StreamingTilesToTensorBatchCalculator : public Node {
         kb.AddInt(g.tile_index).AddFloat(g.x_center).AddFloat(g.y_center)
           .AddFloat(g.width).AddFloat(g.height);
       }
-      key = kb.Build();
+      key = std::move(kb).Build();
       if (auto* hit = matrix_cache_.Get(key)) geom = *hit;
     }
     if (geom == nullptr) {
@@ -747,10 +809,6 @@ class StreamingTilesToTensorBatchCalculator : public Node {
       stats.tile_surface.hits = (gpu_frames_ > 0) ? gpu_frames_ - 1 : 0;
       stats.last_frame_gpu_batches = last_frame_gpu_batches_;
       stats.gpu_to_cpu_fallbacks = gpu_to_cpu_fallbacks_;
-      // gpu_tensor_buffer hit/miss accounting is reported by the framework AHWB
-      // pool (Cache 5) on AHWB platforms; the SSBO-pool counters are surfaced
-      // once GpuResourceLedger is wired to real packet-release/fence signals on
-      // a GLES device.
     }
 #endif  // MEDIAPIPE_STREAMING_TILES_GPU_ZERO_COPY
 #if MEDIAPIPE_STREAMING_TILES_METAL_ZERO_COPY
@@ -819,6 +877,8 @@ class StreamingTilesToTensorBatchCalculator : public Node {
 
   mediapipe::StreamingTilesToTensorBatchCalculatorOptions options_;
   InferenceMetadata meta_;
+  float range_min_ = 0.0f;
+  float range_scale_ = 1.0f;
   bool dynamic_batch_ = false;
   BoundedLruCache<std::shared_ptr<const TileBatchGeometry>> matrix_cache_{0};
   // Monotonic synthetic timestamp for output packets. Incremented after each
@@ -828,7 +888,7 @@ class StreamingTilesToTensorBatchCalculator : public Node {
   std::shared_ptr<MemoryManager> memory_manager_;  // null unless pooling enabled
   cv::Mat resized_workspace_;  // reused across rows/batches when shape matches
   cv::Mat rgb_workspace_;      // used only when CPU input has an alpha channel
-  cv::Mat f32_workspace_;
+  cv::Mat f32_workspace_;      // used only to pack CPU fallback into PHWC4
 #if MEDIAPIPE_STREAMING_TILES_ANY_GPU_ZERO_COPY
   // Shared by both GPU branches (Cache 5 AHWB pool + diagnostic counters).
   std::shared_ptr<MemoryManager> gpu_memory_manager_;
@@ -838,8 +898,11 @@ class StreamingTilesToTensorBatchCalculator : public Node {
 #endif  // MEDIAPIPE_STREAMING_TILES_ANY_GPU_ZERO_COPY
 #if MEDIAPIPE_STREAMING_TILES_GPU_ZERO_COPY
   mediapipe::GlCalculatorHelper gl_helper_;
+  Tensor::OpenGlBufferStorage gl_buffer_storage_ =
+      Tensor::OpenGlBufferStorage::kDefault;
   std::unique_ptr<tflite::gpu::gl::CommandQueue> command_queue_;
   std::unique_ptr<TiledBatchGlWriter> gl_writer_;
+  std::unique_ptr<TiledBatchGlWriter> external_gl_writer_;
   bool gpu_zero_copy_active_ = false;
 #endif  // MEDIAPIPE_STREAMING_TILES_GPU_ZERO_COPY
 #if MEDIAPIPE_STREAMING_TILES_METAL_ZERO_COPY

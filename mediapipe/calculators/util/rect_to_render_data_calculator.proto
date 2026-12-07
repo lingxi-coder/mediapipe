@@ -39,4 +39,7 @@ message RectToRenderDataCalculatorOptions {
   // Radius of top left corner circle. Only supported for oval=false,
   // filled=false.
   optional double top_left_thickness = 5;
+
+  // Reuse render data when NORM_RECTS publishes the same immutable packet.
+  optional bool reuse_normalized_rects = 6;
 }

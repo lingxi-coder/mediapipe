@@ -115,6 +115,27 @@ TEST(BotsortSmokeTest, SkipPredictsAndRedetectionKeepsId) {
   EXPECT_EQ(redetected[0]->track_id, id);
 }
 
+TEST(BotsortSmokeTest, TracksAndAppliesCoverageWithoutAnImage) {
+  BoTSORT tracker(TestParams());
+  const cv::Size size(100, 200);
+  const std::vector<cv::Rect> full_frame = {cv::Rect(0, 0, 100, 200)};
+  auto detected = tracker.track_observed(
+      {Box(10.0F, 50.0F), Box(70.0F, 50.0F)}, size, full_frame);
+  ASSERT_EQ(detected.size(), 2u);
+  const int right_id = detected[1]->track_id;
+
+  auto predicted = tracker.predict_only();
+  ASSERT_EQ(predicted.size(), 2u);
+  EXPECT_EQ(predicted[1]->track_id, right_id);
+
+  auto partial = tracker.track_observed({}, size, {cv::Rect(0, 0, 50, 200)});
+  ASSERT_EQ(partial.size(), 1u);
+  EXPECT_EQ(partial[0]->track_id, right_id);
+  auto redetected = tracker.track_observed({Box(71.0F, 50.0F)}, size, full_frame);
+  ASSERT_EQ(redetected.size(), 1u);
+  EXPECT_EQ(redetected[0]->track_id, right_id);
+}
+
 TEST(BotsortSmokeTest, PartialObservationAppliesNegativeEvidenceLocally) {
   BoTSORT tracker(TestParams());
   cv::Mat frame(200, 100, CV_8UC3, cv::Scalar(0, 0, 0));

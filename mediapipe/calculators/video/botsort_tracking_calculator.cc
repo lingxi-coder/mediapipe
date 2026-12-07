@@ -27,6 +27,7 @@
 #include "absl/status/status.h"
 #include "mediapipe/calculators/video/botsort_tracking_calculator.pb.h"
 #include "mediapipe/framework/formats/tiling_types.h"
+#include "mediapipe/framework/port/android_trace_section.h"
 #include "mediapipe/framework/api2/node.h"
 #include "mediapipe/framework/calculator_framework.h"
 #include "mediapipe/framework/formats/detection.pb.h"
@@ -128,8 +129,10 @@ absl::Status ValidateObservedRoi(const TilePixelRoi& roi, int width,
 
 // Wraps the vendored motion-only BoTSORT tracker as an api2 calculator.
 //
-// Inputs : IMAGE      (ImageFrame) - the current frame; used for global motion
-//                                    compensation (sparse optical flow).
+// Inputs : FRAME_SIZE (std::pair<int, int>) - the source width and height
+//                                    for motion-only tracking.
+//          IMAGE      (ImageFrame) - alternative source when supplying pixels
+//                                    for global motion compensation.
 //          DETECTIONS (std::vector<mediapipe::Detection>) - fresh detections in
 //                                    normalized RELATIVE_BOUNDING_BOX form.
 //          REFRESH (bool) - true for observed inference, false for scheduler
@@ -147,53 +150,56 @@ absl::Status ValidateObservedRoi(const TilePixelRoi& roi, int width,
 // referenced as `::Detection` to disambiguate from `mediapipe::Detection`.
 class BotsortTrackingCalculator : public Node {
  public:
-  static constexpr Input<ImageFrame> kImage{"IMAGE"};
+  static constexpr Input<ImageFrame>::Optional kImage{"IMAGE"};
+  static constexpr Input<std::pair<int, int>>::Optional kFrameSize{
+      "FRAME_SIZE"};
   static constexpr Input<std::vector<Detection>> kDetections{"DETECTIONS"};
   static constexpr Input<bool> kRefresh{"REFRESH"};
   static constexpr Input<std::vector<TilePixelRoi>> kObservedRois{
       "OBSERVED_ROIS"};
   static constexpr Output<std::vector<Detection>> kOut{"DETECTIONS"};
-  MEDIAPIPE_NODE_CONTRACT(kImage, kDetections, kRefresh, kObservedRois, kOut);
+  MEDIAPIPE_NODE_CONTRACT(kImage, kFrameSize, kDetections, kRefresh,
+                          kObservedRois, kOut);
 
   absl::Status Open(CalculatorContext* cc) override {
     const auto& opts = cc->Options<BotsortTrackingCalculatorOptions>();
     ABSL_RETURN_IF_ERROR(ValidateOptions(opts));
-    TrackerParams params;
-    params.track_high_thresh = opts.track_high_threshold();
-    params.track_low_thresh = opts.track_low_threshold();
-    params.new_track_thresh = opts.new_track_threshold();
-    params.track_buffer = opts.track_buffer();
-    params.match_thresh = opts.match_threshold();
-    params.frame_rate = opts.nominal_frame_rate();
-    params.gmc_enabled = opts.enable_gmc();
-    params.reid_enabled = false;
-    Config<GMC_Params> gmc_config = std::monostate{};
-    if (opts.enable_gmc()) {
-      GMC_Params gmc;
-      gmc.method_ = GMC_Method::SparseOptFlow;
-      gmc.method_params_ = SparseOptFlow_Params{};
-      gmc_config = gmc;
+    if (kImage(cc).IsConnected() == kFrameSize(cc).IsConnected()) {
+      return absl::InvalidArgumentError(
+          "BoTSORT requires exactly one of IMAGE and FRAME_SIZE.");
     }
-    tracker_ = std::make_unique<BoTSORT>(
-        Config<TrackerParams>(params), gmc_config,
-        Config<ReIDParams>(std::monostate{}), "");
+    if (opts.enable_gmc() && kFrameSize(cc).IsConnected()) {
+      return absl::InvalidArgumentError("BoTSORT GMC requires IMAGE.");
+    }
+    tracker_ = CreateTracker(opts);
     return absl::OkStatus();
   }
 
   absl::Status Process(CalculatorContext* cc) override {
-    if (kImage(cc).IsEmpty() || kDetections(cc).IsEmpty() ||
+    AndroidTraceSection trace("DG BoT-SORT");
+    const bool uses_image = kImage(cc).IsConnected();
+    if ((uses_image ? kImage(cc).IsEmpty() : kFrameSize(cc).IsEmpty()) ||
+        kDetections(cc).IsEmpty() ||
         kRefresh(cc).IsEmpty() || kObservedRois(cc).IsEmpty()) {
       return absl::InvalidArgumentError(
-          "BoTSORT requires IMAGE, DETECTIONS, REFRESH, and OBSERVED_ROIS "
-          "packets at every source timestamp.");
+          "BoTSORT requires frame geometry, DETECTIONS, REFRESH, and "
+          "OBSERVED_ROIS packets at every source timestamp.");
     }
-    const ImageFrame& image = *kImage(cc);
-    if (image.Width() <= 0 || image.Height() <= 0) {
-      return absl::InvalidArgumentError("BoTSORT image dimensions must be positive.");
+    const ImageFrame* image = uses_image ? &*kImage(cc) : nullptr;
+    const auto [frame_width, frame_height] =
+        image ? std::pair(image->Width(), image->Height()) : *kFrameSize(cc);
+    if (frame_width <= 0 || frame_height <= 0) {
+      return absl::InvalidArgumentError(
+          "BoTSORT frame dimensions must be positive.");
     }
-    cv::Mat frame = formats::MatView(&image);
-    const float width = static_cast<float>(image.Width());
-    const float height = static_cast<float>(image.Height());
+    const cv::Size frame_size(frame_width, frame_height);
+    if (!frame_size_.empty() && frame_size_ != frame_size) {
+      tracker_ = CreateTracker(cc->Options<BotsortTrackingCalculatorOptions>());
+    }
+    frame_size_ = frame_size;
+    const cv::Mat frame = image ? formats::MatView(image) : cv::Mat();
+    const float width = static_cast<float>(frame_width);
+    const float height = static_cast<float>(frame_height);
 
     const std::vector<Detection>& dets = *kDetections(cc);
     std::vector<::Detection> bs_dets;
@@ -225,17 +231,19 @@ class BotsortTrackingCalculator : public Node {
       std::vector<cv::Rect> rois;
       rois.reserve(input_rois.size());
       for (const TilePixelRoi& roi : input_rois) {
-        ABSL_RETURN_IF_ERROR(ValidateObservedRoi(roi, image.Width(), image.Height()));
+        ABSL_RETURN_IF_ERROR(
+            ValidateObservedRoi(roi, frame_width, frame_height));
         rois.emplace_back(roi.x, roi.y, roi.width, roi.height);
       }
-      tracks = tracker_->track_observed(bs_dets, frame, rois);
+      tracks = image ? tracker_->track_observed(bs_dets, frame, rois)
+                     : tracker_->track_observed(bs_dets, frame_size, rois);
     } else {
-      tracks = tracker_->predict_only(frame);
+      tracks = image ? tracker_->predict_only(frame) : tracker_->predict_only();
     }
     std::vector<Detection> out;
     out.reserve(tracks.size());
     for (const std::shared_ptr<Track>& t : tracks) {
-      const std::vector<float> tlwh = t->get_tlwh();
+      const auto& tlwh = t->tlwh();
       Detection det;
       det.add_score(t->get_score());
       det.add_label_id(static_cast<int>(t->get_class_id()));
@@ -257,6 +265,29 @@ class BotsortTrackingCalculator : public Node {
   }
 
  private:
+  static std::unique_ptr<BoTSORT> CreateTracker(
+      const BotsortTrackingCalculatorOptions& opts) {
+    TrackerParams params;
+    params.track_high_thresh = opts.track_high_threshold();
+    params.track_low_thresh = opts.track_low_threshold();
+    params.new_track_thresh = opts.new_track_threshold();
+    params.track_buffer = opts.track_buffer();
+    params.match_thresh = opts.match_threshold();
+    params.frame_rate = opts.nominal_frame_rate();
+    params.gmc_enabled = opts.enable_gmc();
+    params.reid_enabled = false;
+    Config<GMC_Params> gmc_config = std::monostate{};
+    if (opts.enable_gmc()) {
+      GMC_Params gmc;
+      gmc.method_ = GMC_Method::SparseOptFlow;
+      gmc.method_params_ = SparseOptFlow_Params{};
+      gmc_config = gmc;
+    }
+    return std::make_unique<BoTSORT>(Config<TrackerParams>(params), gmc_config,
+                                     Config<ReIDParams>(std::monostate{}), "");
+  }
+
+  cv::Size frame_size_;
   std::unique_ptr<BoTSORT> tracker_;
 };
 

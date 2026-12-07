@@ -18,6 +18,7 @@
 #include "absl/status/status.h"
 #include "mediapipe/calculators/util/tile_grid_calculator.pb.h"
 #include "mediapipe/framework/api2/node.h"
+#include "mediapipe/framework/api2/packet.h"
 #include "mediapipe/framework/calculator_framework.h"
 #include "mediapipe/framework/formats/rect.pb.h"
 #include "mediapipe/framework/port/ret_check.h"
@@ -29,9 +30,11 @@ namespace api2 {
 // formula: tile_w = 1 / (cols - (cols-1)*overlap); stride = tile_w *
 // (1 - overlap).
 class TileGridCalculator : public Node {
+  using TileList = std::vector<NormalizedRect>;
+
  public:
   static constexpr Input<AnyType> kTick{"TICK"};
-  static constexpr Output<std::vector<NormalizedRect>> kTiles{"TILES"};
+  static constexpr Output<TileList> kTiles{"TILES"};
   MEDIAPIPE_NODE_CONTRACT(kTick, kTiles);
 
   absl::Status Open(CalculatorContext* cc) override {
@@ -40,6 +43,7 @@ class TileGridCalculator : public Node {
     RET_CHECK_GE(o.cols(), 1);
     RET_CHECK_GE(o.overlap_fraction(), 0.0f);
     RET_CHECK_LT(o.overlap_fraction(), 1.0f);
+    TileList tiles;
     if (!o.explicit_tiles().empty()) {
       RET_CHECK(o.rows() == 1 && o.cols() == 1)
           << "explicit_tiles is mutually exclusive with a rows/cols grid";
@@ -48,39 +52,38 @@ class TileGridCalculator : public Node {
              "both";
       for (const auto& t : o.explicit_tiles()) {
         RET_CHECK(t.width() > 0 && t.height() > 0);
-        NormalizedRect r;
+        auto& r = tiles.emplace_back();
         r.set_x_center(t.x_center());
         r.set_y_center(t.y_center());
         r.set_width(t.width());
         r.set_height(t.height());
-        tiles_.push_back(std::move(r));
       }
-      return absl::OkStatus();
-    }
-    const float of = o.overlap_fraction();
-    const float tw = 1.0f / (o.cols() - (o.cols() - 1) * of);
-    const float th = 1.0f / (o.rows() - (o.rows() - 1) * of);
-    const float sx = tw * (1.0f - of), sy = th * (1.0f - of);
-    for (int r = 0; r < o.rows(); ++r) {
-      for (int c = 0; c < o.cols(); ++c) {
-        NormalizedRect t;
-        t.set_x_center(c * sx + tw / 2);
-        t.set_y_center(r * sy + th / 2);
-        t.set_width(tw);
-        t.set_height(th);
-        tiles_.push_back(std::move(t));
+    } else {
+      const float of = o.overlap_fraction();
+      const float tw = 1.0f / (o.cols() - (o.cols() - 1) * of);
+      const float th = 1.0f / (o.rows() - (o.rows() - 1) * of);
+      const float sx = tw * (1.0f - of), sy = th * (1.0f - of);
+      for (int r = 0; r < o.rows(); ++r) {
+        for (int c = 0; c < o.cols(); ++c) {
+          auto& t = tiles.emplace_back();
+          t.set_x_center(c * sx + tw / 2);
+          t.set_y_center(r * sy + th / 2);
+          t.set_width(tw);
+          t.set_height(th);
+        }
       }
     }
+    tiles_ = api2::MakePacket<TileList>(std::move(tiles));
     return absl::OkStatus();
   }
 
   absl::Status Process(CalculatorContext* cc) override {
-    kTiles(cc).Send(tiles_);
+    kTiles(cc).Send(tiles_.At(cc->InputTimestamp()));
     return absl::OkStatus();
   }
 
  private:
-  std::vector<NormalizedRect> tiles_;
+  Packet<TileList> tiles_;
 };
 
 MEDIAPIPE_REGISTER_NODE(TileGridCalculator);

@@ -111,6 +111,19 @@ BoTSORT::track(const std::vector<Detection> &detections, const cv::Mat &frame)
 std::vector<std::shared_ptr<Track>>
 BoTSORT::predict_only(const cv::Mat &frame)
 {
+    return _predict_only(&frame);
+}
+
+std::vector<std::shared_ptr<Track>>
+BoTSORT::predict_only()
+{
+    CV_Assert(!_gmc_enabled && !_reid_enabled);
+    return _predict_only(nullptr);
+}
+
+std::vector<std::shared_ptr<Track>>
+BoTSORT::_predict_only(const cv::Mat *frame)
+{
     PROFILE_FUNCTION();
     _frame_id++;
 
@@ -140,6 +153,24 @@ BoTSORT::track_observed(const std::vector<Detection> &detections,
                         const cv::Mat &frame,
                         const std::vector<cv::Rect> &observed_rois)
 {
+    return _track_observed(detections, frame.size(), observed_rois, &frame);
+}
+
+std::vector<std::shared_ptr<Track>>
+BoTSORT::track_observed(const std::vector<Detection> &detections,
+                        const cv::Size &frame_size,
+                        const std::vector<cv::Rect> &observed_rois)
+{
+    CV_Assert(!_gmc_enabled && !_reid_enabled);
+    return _track_observed(detections, frame_size, observed_rois, nullptr);
+}
+
+std::vector<std::shared_ptr<Track>>
+BoTSORT::_track_observed(const std::vector<Detection> &detections,
+                         const cv::Size &frame_size,
+                         const std::vector<cv::Rect> &observed_rois,
+                         const cv::Mat *frame)
+{
     PROFILE_FUNCTION();
     ////////////////// CREATE TRACK OBJECT FOR ALL THE DETECTIONS //////////////////
     // For all detections, extract features, create tracks and classify on the segregate of confidence
@@ -158,10 +189,10 @@ BoTSORT::track_observed(const std::vector<Detection> &detections,
             detection.bbox_tlwh.x = std::max(0.0f, detection.bbox_tlwh.x);
             detection.bbox_tlwh.y = std::max(0.0f, detection.bbox_tlwh.y);
             detection.bbox_tlwh.width =
-                    std::min(static_cast<float>(frame.cols - 1),
+                    std::min(static_cast<float>(frame_size.width - 1),
                              detection.bbox_tlwh.width);
             detection.bbox_tlwh.height =
-                    std::min(static_cast<float>(frame.rows - 1),
+                    std::min(static_cast<float>(frame_size.height - 1),
                              detection.bbox_tlwh.height);
 
             std::shared_ptr<Track> tracklet;
@@ -174,7 +205,7 @@ BoTSORT::track_observed(const std::vector<Detection> &detections,
                 if (_reid_enabled)
                 {
                     FeatureVector embedding =
-                            _extract_features(frame, detection.bbox_tlwh);
+                            _extract_features(*frame, detection.bbox_tlwh);
                     tracklet = std::make_shared<Track>(
                             tlwh, detection.confidence, detection.class_id,
                             embedding);
@@ -308,7 +339,7 @@ BoTSORT::track_observed(const std::vector<Detection> &detections,
         const std::shared_ptr<Track> &track =
                 unmatched_tracks_after_1st_association[unmatched_track_index];
         if (track->state != TrackState::Lost &&
-            _center_is_observed(track, observed_rois, frame.size()))
+            _center_is_observed(track, observed_rois, frame_size))
         {
             track->mark_lost();
             lost_tracks.push_back(track);
@@ -386,7 +417,7 @@ BoTSORT::track_observed(const std::vector<Detection> &detections,
     {
         const std::shared_ptr<Track> &track =
                 unconfirmed_tracks[unmatched_track_index];
-        if (_center_is_observed(track, observed_rois, frame.size()))
+        if (_center_is_observed(track, observed_rois, frame_size))
         {
             track->mark_removed();
             removed_tracks.push_back(track);
@@ -506,7 +537,7 @@ bool BoTSORT::_center_is_observed(
 
 
 void BoTSORT::_predict_tracks(
-        const cv::Mat &frame, const std::vector<Detection> &detections,
+        const cv::Mat *frame, const std::vector<Detection> &detections,
         std::vector<std::shared_ptr<Track>> *tracks_pool,
         std::vector<std::shared_ptr<Track>> *unconfirmed_tracks)
 {
@@ -527,7 +558,7 @@ void BoTSORT::_predict_tracks(
                 _foreground_boxes(detections, *tracks_pool,
                                   *unconfirmed_tracks);
         HomographyMatrix H =
-                _gmc_algo->apply(frame, detections, foreground_boxes);
+                _gmc_algo->apply(*frame, detections, foreground_boxes);
         Track::multi_gmc(*tracks_pool, H);
         Track::multi_gmc(*unconfirmed_tracks, H);
     }

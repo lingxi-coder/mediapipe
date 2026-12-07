@@ -61,7 +61,12 @@ uniform float beta;
 uniform int row_base;        // tile_row * out_height * out_width
 uniform vec2 roi_sampling_inset;
 uniform mat4 transform_matrix;
+#ifdef EXTERNAL_INPUT
+uniform mat4 texture_transform;
+uniform mediump samplerExternalOES input_data;
+#else
 uniform mediump sampler2D input_data;
+#endif
 
 void main() {
     int out_width = out_size.x;
@@ -86,7 +91,12 @@ void main() {
     // so we invert y coordinate.
     tc.y = 1.0f - tc.y;
 #endif  // INPUT_STARTS_AT_BOTTOM
-    vec4 src_value = alpha * texture(input_data, tc.xy) + beta;
+#ifdef EXTERNAL_INPUT
+    vec2 uv = (texture_transform * tc).xy;
+#else
+    vec2 uv = tc.xy;
+#endif
+    vec4 src_value = alpha * texture(input_data, uv) + beta;
 
 #ifdef CUSTOM_ZERO_BORDER_MODE
     float out_of_bounds =
@@ -119,7 +129,7 @@ absl::Status SetMat4x4(const tflite::gpu::gl::GlProgram& program,
 
 absl::StatusOr<std::unique_ptr<TiledBatchGlWriter>> TiledBatchGlWriter::Create(
     const mediapipe::GlContext& gl_context, int out_w, int out_h, int channels,
-    BorderMode border_mode, bool input_starts_at_bottom) {
+    BorderMode border_mode, bool input_starts_at_bottom, bool external_input) {
   RET_CHECK_GT(out_w, 0);
   RET_CHECK_GT(out_h, 0);
   RET_CHECK_EQ(channels, 3)
@@ -127,7 +137,8 @@ absl::StatusOr<std::unique_ptr<TiledBatchGlWriter>> TiledBatchGlWriter::Create(
       << channels;
 
   const bool use_custom_zero_border =
-      border_mode == BorderMode::kZero && !IsGlClampToBorderSupported(gl_context);
+      border_mode == BorderMode::kZero &&
+      (external_input || !IsGlClampToBorderSupported(gl_context));
 
   const tflite::gpu::uint3 workgroup_size = {8, 8, 1};
   std::string starts_at_bottom_def;
@@ -142,9 +153,15 @@ absl::StatusOr<std::unique_ptr<TiledBatchGlWriter>> TiledBatchGlWriter::Create(
       #define CUSTOM_ZERO_BORDER_MODE
     )";
   }
-  const std::string full_shader_source = absl::StrCat(
+  std::string full_shader_source = absl::StrCat(
       tflite::gpu::gl::GetShaderHeader(workgroup_size), starts_at_bottom_def,
       custom_zero_border_mode_def, kShaderCode);
+  if (external_input) {
+    full_shader_source.insert(
+        full_shader_source.find('\n') + 1,
+        "#extension GL_OES_EGL_image_external_essl3 : require\n"
+        "#define EXTERNAL_INPUT\n");
+  }
 
   tflite::gpu::gl::GlShader shader;
   ABSL_RETURN_IF_ERROR(tflite::gpu::gl::GlShader::CompileShader(
@@ -163,7 +180,8 @@ absl::Status TiledBatchGlWriter::WriteTileRow(
     const tflite::gpu::HW& texture_size, const RotatedRect& sub_rect,
     int tile_row, float alpha, float beta,
     tflite::gpu::gl::CommandQueue* command_queue,
-    tflite::gpu::gl::GlBuffer* dest) {
+    tflite::gpu::gl::GlBuffer* dest,
+    const std::array<float, 16>* texture_transform) {
   RET_CHECK_GE(tile_row, 0);
   RET_CHECK_GT(sub_rect.width, 0.0f);
   RET_CHECK_GT(sub_rect.height, 0.0f);
@@ -172,27 +190,30 @@ absl::Status TiledBatchGlWriter::WriteTileRow(
                                          texture_size.h,
                                          /*flip_horizontally=*/false,
                                          &transform_mat);
-  ABSL_RETURN_IF_ERROR(texture.BindAsSampler2D(0));
+  if (texture_transform) {
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(texture.target(), texture.id());
+    const GLint uniform = glGetUniformLocation(program_.id(), "texture_transform");
+    glProgramUniformMatrix4fv(program_.id(), uniform, 1, GL_FALSE,
+                             texture_transform->data());
+  } else {
+    ABSL_RETURN_IF_ERROR(texture.BindAsSampler2D(0));
+  }
 
-  // a) Filtering.
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-
-  // b) Clamping.
-  switch (border_mode_) {
-    case BorderMode::kReplicate: {
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-      break;
-    }
-    case BorderMode::kZero: {
-      if (!use_custom_zero_border_) {
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
-        glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR,
-                         std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f}.data());
-      }
-      break;
+  // The external camera producer initializes its sampler parameters before
+  // handing the shared texture to both the preprocessing and preview contexts.
+  const GLenum target = texture.target();
+  if (!texture_transform) {
+    glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    if (border_mode_ == BorderMode::kReplicate) {
+      glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    } else if (!use_custom_zero_border_) {
+      glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+      glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+      glTexParameterfv(target, GL_TEXTURE_BORDER_COLOR,
+                       std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f}.data());
     }
   }
 
@@ -225,10 +246,12 @@ absl::Status TiledBatchGlWriter::WriteTileRow(
   ABSL_RETURN_IF_ERROR(command_queue->Dispatch(program_, num_workgroups));
 
   // Resetting to MediaPipe texture param defaults.
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  if (!texture_transform) {
+    glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  }
 
   return absl::OkStatus();
 }

@@ -2581,10 +2581,20 @@ cc_library(
         "//mediapipe/framework/formats:detection_cc_proto",
         "//mediapipe/framework/formats:location_data_cc_proto",
         "//mediapipe/framework/formats:tensor",
+        "//mediapipe/framework/port:android_trace_section",
         "//mediapipe/framework/port:ret_check",
-        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/status",
-    ],
+    ] + select({
+        "//mediapipe:android": [
+            "//mediapipe/gpu:gl_base",
+            "//mediapipe/gpu:gl_context",
+            "//mediapipe/gpu:gl_context_options_cc_proto",
+            "//mediapipe/gpu:gpu_service",
+            "//mediapipe/gpu:shader_util",
+            "@com_google_absl//absl/log:absl_log",
+        ],
+        "//conditions:default": [],
+    }),
     alwayslink = 1,
 )
 
