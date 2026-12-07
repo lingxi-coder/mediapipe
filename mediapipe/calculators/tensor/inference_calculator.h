@@ -23,8 +23,9 @@
 #include <utility>
 #include <vector>
 
-#include "absl/status/status.h"
-#include "absl/status/statusor.h"
+#include "absl/status/status.h"         // from @com_google_absl
+#include "absl/status/status_macros.h"  // from @com_google_absl
+#include "absl/status/statusor.h"       // from @com_google_absl
 #include "mediapipe/calculators/tensor/inference_calculator.pb.h"
 #include "mediapipe/calculators/tensor/inference_io_mapper.h"
 #include "mediapipe/calculators/tensor/tensor_span.h"
@@ -36,11 +37,10 @@
 #include "mediapipe/framework/calculator_framework.h"
 #include "mediapipe/framework/formats/inference_metadata.pb.h"
 #include "mediapipe/framework/formats/tensor.h"
-#include "mediapipe/framework/port/status_macros.h"
 #include "mediapipe/framework/resources.h"
 #include "mediapipe/util/tflite/tflite_model_loader.h"
-#include "tflite/core/api/op_resolver.h"
-#include "tflite/kernels/register.h"
+#include "tflite/core/api/op_resolver.h"  // from @litert
+#include "tflite/kernels/register.h"      // from @litert
 
 namespace mediapipe {
 
@@ -263,10 +263,7 @@ class InferenceCalculatorNodeImpl : public NodeImpl<Intf, Impl> {
       }
       const auto& input_tensors = *InferenceCalculator::kInTensors(cc);
       RET_CHECK(!input_tensors.empty());
-      ABSL_ASSIGN_OR_RETURN(
-          auto output_tensors,
-          RemapAndProcessTensors(cc, MakeTensorSpan(input_tensors)));
-      return SendOutputTensors(cc, std::move(output_tensors));
+      return ProcessTensors(cc, MakeTensorSpan(input_tensors));
     }
     // Using new direct Tensor inputs; return early if any empty streams.
     for (int i = 0; i < InferenceCalculator::kInTensor(cc).Count(); ++i) {
@@ -275,11 +272,8 @@ class InferenceCalculatorNodeImpl : public NodeImpl<Intf, Impl> {
       }
     }
 
-    ABSL_ASSIGN_OR_RETURN(
-        auto output_tensors,
-        RemapAndProcessTensors(
-            cc, MakeTensorSpan(InferenceCalculator::kInTensor(cc))));
-    return SendOutputTensors(cc, std::move(output_tensors));
+    return ProcessTensors(cc,
+                          MakeTensorSpan(InferenceCalculator::kInTensor(cc)));
   }
 
  protected:
@@ -292,23 +286,49 @@ class InferenceCalculatorNodeImpl : public NodeImpl<Intf, Impl> {
     return io_mapper_->UpdateIoMap(GetInputOutputConfig(cc), tensor_names);
   }
 
+  // Looks up InputOutputConfig from side-packet or options. Returns an
+  // empty map in case of missing configuration.
+  static mediapipe::InferenceCalculatorOptions::InputOutputConfig
+  GetInputOutputConfig(CalculatorContext* cc) {
+    if (InferenceCalculator::kSideInIoMap(cc).IsConnected()) {
+      return *InferenceCalculator::kSideInIoMap(cc)
+                  .As<mediapipe::InferenceCalculatorOptions::
+                          InputOutputConfig>();
+    }
+    const auto& options = cc->Options<mediapipe::InferenceCalculatorOptions>();
+    if (options.has_input_output_config()) {
+      return options.input_output_config();
+    }
+    // In case of missing configuration, return empty config.
+    return mediapipe::InferenceCalculatorOptions::InputOutputConfig();
+  }
+
   // Process call providing TensorSpan input.
   virtual absl::StatusOr<std::vector<Tensor>> Process(
       CalculatorContext* cc, const TensorSpan& tensor_span) = 0;
 
+  virtual absl::Status HandleInferenceError(CalculatorContext* cc,
+                                            const absl::Status& status) {
+    return status;
+  }
+
  private:
   // Remaps input tensors according to the IO map, runs inference, and remaps
   // output tensors.
-  absl::StatusOr<std::vector<Tensor>> RemapAndProcessTensors(
+  absl::Status ProcessTensors(
       CalculatorContext* cc, const TensorSpan& input_tensors) {
     RET_CHECK(io_mapper_ != nullptr)
         << "IO mapper is not initialized. MaybeUpdateIoMapping must be called "
            "prior to Process.";
     ABSL_ASSIGN_OR_RETURN(const TensorSpan input_tensors_remapped,
                           io_mapper_->RemapInputTensors(input_tensors));
-    ABSL_ASSIGN_OR_RETURN(std::vector<Tensor> output_tensors,
-                          Process(cc, input_tensors_remapped));
-    return io_mapper_->RemapOutputTensors(std::move(output_tensors));
+    auto output_tensors = Process(cc, input_tensors_remapped);
+    if (!output_tensors.ok()) {
+      return HandleInferenceError(cc, output_tensors.status());
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        auto remapped, io_mapper_->RemapOutputTensors(std::move(*output_tensors)));
+    return SendOutputTensors(cc, std::move(remapped));
   }
 
   // Send output tensors into the proper output streams, regardless of how
@@ -328,23 +348,6 @@ class InferenceCalculatorNodeImpl : public NodeImpl<Intf, Impl> {
       }
     }
     return absl::OkStatus();
-  }
-
-  // Looks up InputOutputConfig from side-packet or options. Returns an
-  // empty map in case of missing configuration.
-  static mediapipe::InferenceCalculatorOptions::InputOutputConfig
-  GetInputOutputConfig(CalculatorContext* cc) {
-    if (InferenceCalculator::kSideInIoMap(cc).IsConnected()) {
-      return *InferenceCalculator::kSideInIoMap(cc)
-                  .As<mediapipe::InferenceCalculatorOptions::
-                          InputOutputConfig>();
-    }
-    const auto& options = cc->Options<mediapipe::InferenceCalculatorOptions>();
-    if (options.has_input_output_config()) {
-      return options.input_output_config();
-    }
-    // In case of missing configuration, return empty config.
-    return mediapipe::InferenceCalculatorOptions::InputOutputConfig();
   }
 
   std::unique_ptr<InferenceIoMapper> io_mapper_;

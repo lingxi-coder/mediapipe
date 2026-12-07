@@ -15,6 +15,7 @@
 #include "mediapipe/framework/formats/tensor.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -23,6 +24,8 @@
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
@@ -30,7 +33,9 @@
 #include "mediapipe/framework/port.h"
 #include "mediapipe/framework/port/aligned_malloc_and_free.h"  // IWYU pragma: keep
 #include "mediapipe/framework/port/ret_check.h"
-#include "mediapipe/framework/port/status_macros.h"
+#if defined(__ANDROID__) && !defined(MEDIAPIPE_DISABLE_SSBO_POOL_TRACING)
+#include "mediapipe/framework/port/android_trace_section.h"
+#endif
 #if MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_30
 #include "mediapipe/gpu/gl_base.h"
 #endif  // MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_30
@@ -116,6 +121,10 @@ void MtlBufferView::AllocateMtlBuffer(const Tensor& tensor,
   if (!tensor.cpu_buffer_) {
     // It also means that the metal buffer is not allocated yet.
     tensor.cpu_buffer_ = AllocateVirtualMemory(tensor.bytes());
+    if (tensor.read_only_cpu_buffer_) {
+      std::memcpy(tensor.cpu_buffer_, tensor.read_only_cpu_buffer_.get(),
+                  tensor.bytes());
+    }
   }
   if (!tensor.mtl_resources_->metal_buffer) {
     tensor.mtl_resources_->metal_buffer = [tensor.mtl_resources_->device
@@ -154,6 +163,8 @@ MtlBufferView MtlBufferView::GetWriteView(const Tensor& tensor,
 MtlBufferView MtlBufferView::GetWriteView(const Tensor& tensor,
                                           id<MTLDevice> device) {
   auto lock(std::make_unique<absl::MutexLock>(&tensor.view_mutex_));
+  ABSL_CHECK(!tensor.read_only_cpu_buffer_)
+      << "Tensor CPU buffer is read-only.";
   tensor.valid_ = Tensor::kValidMetalBuffer;
   AllocateMtlBuffer(tensor, device);
   return {tensor.mtl_resources_->metal_buffer, std::move(lock)};
@@ -235,6 +246,7 @@ Tensor::OpenGlTexture2dView Tensor::GetOpenGlTexture2dReadView() const {
 
 Tensor::OpenGlTexture2dView Tensor::GetOpenGlTexture2dWriteView() const {
   auto lock = std::make_unique<absl::MutexLock>(&view_mutex_);
+  ABSL_CHECK(!read_only_cpu_buffer_) << "Tensor CPU buffer is read-only.";
   AllocateOpenGlTexture2d();
 #ifdef __EMSCRIPTEN__
   // On web, we may have to change type from float to half-float
@@ -346,6 +358,272 @@ void Tensor::AllocateOpenGlTexture2d() const {
 #endif  // MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_30
 
 #if MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
+namespace tensor_internal {
+
+// The pool never retains a GlContext or a GlSyncPoint (which owns a context).
+// Raw syncs are polled and deleted in the buffer's owning share group.
+struct PooledOpenGlBuffer {
+  GLuint name;
+  int bytes;
+  GLsync write_fence = nullptr;
+  std::array<GLsync, 4> read_fences{};
+  bool reusable = true;
+
+  void FinishWrite() {
+    if (write_fence) glDeleteSync(write_fence);
+    write_fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (write_fence) {
+      glFlush();
+    } else {
+      // Preserve write visibility if a fence could not be created.
+      reusable = false;
+      glFinish();
+    }
+  }
+
+  void FinishRead() {
+    if (!reusable) return;
+    auto slot = std::find(read_fences.begin(), read_fences.end(), nullptr);
+    if (slot == read_fences.end()) {
+      reusable = false;
+      return;
+    }
+    *slot = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (*slot) {
+      // Submission has to happen on the reader's context. A later poll from
+      // the owner cannot flush a different context's commands.
+      glFlush();
+    } else {
+      reusable = false;
+    }
+  }
+
+  bool ReadyForReuse() {
+    if (!reusable) return false;
+    bool ready = Poll(write_fence);
+    for (auto& fence : read_fences) {
+      if (!Poll(fence)) ready = false;
+    }
+    return ready;
+  }
+
+  void Delete() {
+    if (write_fence) glDeleteSync(write_fence);
+    for (auto fence : read_fences) {
+      if (fence) glDeleteSync(fence);
+    }
+    glDeleteBuffers(1, &name);
+  }
+
+ private:
+  bool Poll(GLsync& fence) {
+    if (!fence) return true;
+    const GLenum status = glClientWaitSync(fence, 0, 0);
+    if (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED) {
+      glDeleteSync(std::exchange(fence, nullptr));
+      return true;
+    }
+    if (status != GL_TIMEOUT_EXPIRED) reusable = false;
+    return false;
+  }
+};
+
+}  // namespace tensor_internal
+
+namespace {
+
+using tensor_internal::PooledOpenGlBuffer;
+
+GLuint NewOpenGlBuffer(int bytes, bool verify_storage = false,
+                       const char* trace_name = nullptr) {
+#if defined(__ANDROID__) && !defined(MEDIAPIPE_DISABLE_SSBO_POOL_TRACING)
+  AndroidTraceSection trace(trace_name);
+#else
+  static_cast<void>(trace_name);
+#endif
+  GLuint name = 0;
+  glGenBuffers(1, &name);
+  glBindBuffer(GL_SHADER_STORAGE_BUFFER, name);
+  glBufferData(GL_SHADER_STORAGE_BUFFER, bytes, nullptr, GL_STREAM_COPY);
+  if (verify_storage) {
+    GLint allocated_bytes = 0;
+    glGetBufferParameteriv(GL_SHADER_STORAGE_BUFFER, GL_BUFFER_SIZE,
+                           &allocated_bytes);
+    if (allocated_bytes != bytes) {
+      glDeleteBuffers(1, &name);
+      name = GL_INVALID_INDEX;
+    }
+  }
+  glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+  return name;
+}
+
+// Each attachment is accessed only in its owning GL context. The caps cover
+// both live leases and returned buffers, including those waiting on the GPU.
+class OpenGlBufferPool {
+ public:
+  ~OpenGlBufferPool() {
+    for (auto& buffer : returned_) {
+      if (buffer) buffer->Delete();
+    }
+    if (allocations_ || fallback_allocations_) {
+      ABSL_LOG(INFO) << "OpenGL tensor pool allocations=" << allocations_
+                     << " reuses=" << reuses_
+                     << " fallback_allocations=" << fallback_allocations_;
+    }
+  }
+
+  std::shared_ptr<PooledOpenGlBuffer> Acquire(int bytes) {
+    for (auto& buffer : returned_) {
+      if (!buffer || buffer->bytes != bytes) continue;
+      if (buffer->ReadyForReuse()) {
+#if defined(__ANDROID__) && !defined(MEDIAPIPE_DISABLE_SSBO_POOL_TRACING)
+        AndroidTraceSection trace("DG Tensor SSBO reuse");
+#endif
+        ++reuses_;
+        return std::move(buffer);
+      }
+      if (!buffer->reusable) Discard(buffer);
+    }
+
+    if (bytes > 0 && bytes <= kMaxBytes) {
+      // Make room for a new shape if a completed old allocation is idle.
+      for (auto& buffer : returned_) {
+        if (CanAllocate(bytes)) break;
+        if (buffer && buffer->bytes != bytes &&
+            (buffer->ReadyForReuse() || !buffer->reusable)) {
+          Discard(buffer);
+        }
+      }
+      if (CanAllocate(bytes)) {
+        const GLuint name = NewOpenGlBuffer(bytes, /*verify_storage=*/true,
+                                             "DG Tensor SSBO pooled allocation");
+        if (name != GL_INVALID_INDEX) {
+          ++buffers_;
+          bytes_ += bytes;
+          ++allocations_;
+          return std::make_shared<PooledOpenGlBuffer>(
+              PooledOpenGlBuffer{.name = name, .bytes = bytes});
+        }
+      }
+    }
+    ++fallback_allocations_;
+    return nullptr;
+  }
+
+  void Release(std::shared_ptr<PooledOpenGlBuffer> buffer) {
+    if (!buffer->reusable || !buffer->write_fence) {
+      Discard(buffer);
+      return;
+    }
+    auto slot = std::find(returned_.begin(), returned_.end(), nullptr);
+    ABSL_CHECK(slot != returned_.end());
+    *slot = std::move(buffer);
+  }
+
+ private:
+  // Three overlapping 2x640 RGB inputs plus dense YOLO outputs fit together.
+  static constexpr int kMaxBuffers = 8;
+  static constexpr int kMaxBytes = 48 * 1024 * 1024;
+
+  bool CanAllocate(int bytes) const {
+    return buffers_ < kMaxBuffers && bytes <= kMaxBytes - bytes_;
+  }
+
+  void Discard(std::shared_ptr<PooledOpenGlBuffer>& buffer) {
+    --buffers_;
+    bytes_ -= buffer->bytes;
+    // GL retains the old storage for commands already submitted against it.
+    // Discarding drops the name without making that storage available again.
+    buffer->Delete();
+    buffer.reset();
+  }
+
+  std::array<std::shared_ptr<PooledOpenGlBuffer>, kMaxBuffers> returned_;
+  int buffers_ = 0;
+  int bytes_ = 0;
+  uint64_t allocations_ = 0;
+  uint64_t reuses_ = 0;
+  uint64_t fallback_allocations_ = 0;
+};
+
+constexpr GlContext::Attachment<OpenGlBufferPool> kOpenGlBufferPool(
+    [](GlContext&) {
+      return GlContext::Attachment<OpenGlBufferPool>::MakePtr();
+    });
+
+}  // namespace
+
+Tensor::OpenGlBufferView::OpenGlBufferView(
+    bool is_write_view, GLuint name, std::unique_ptr<absl::MutexLock>&& lock,
+    GLsync* ssbo_read, GlContext* gl_context,
+    std::shared_ptr<GlSyncPoint>* gl_write_read_sync,
+    absl::AnyInvocable<void()> on_write_completed,
+    PooledOpenGlBuffer* pooled_buffer)
+    : View(std::move(lock)),
+      is_write_view_(is_write_view),
+      name_(name),
+      ssbo_read_(ssbo_read),
+      gl_context_(gl_context),
+      gl_write_read_sync_(gl_write_read_sync),
+      on_write_completed_(std::move(on_write_completed)),
+      pooled_buffer_(pooled_buffer),
+      view_context_(pooled_buffer ? GlContext::GetCurrentNativeContext()
+                                  : kPlatformGlContextNone) {
+  if (!is_write_view) MaybeWaitForWrites();
+}
+
+Tensor::OpenGlBufferView::~OpenGlBufferView() {
+  if (pooled_buffer_) {
+    if (view_context_ != kPlatformGlContextNone &&
+        view_context_ == GlContext::GetCurrentNativeContext() &&
+        (!is_write_view_ || gl_context_->IsCurrent())) {
+      if (is_write_view_) {
+        glMemoryBarrier(GL_ALL_BARRIER_BITS);
+        pooled_buffer_->FinishWrite();
+      } else {
+        pooled_buffer_->FinishRead();
+      }
+      return;
+    }
+    // There is no way to fence unknown GPU work. Use ordinary GL deletion
+    // instead of returning this allocation to the pool.
+    pooled_buffer_->reusable = false;
+  }
+
+  if (!is_write_view_) {
+    if (ssbo_read_) {
+      // TODO: multiple AHWB readers may need multiple sync fences.
+      *ssbo_read_ = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    }
+  } else if (gl_context_ && (gl_write_read_sync_ || on_write_completed_)) {
+    gl_context_->Run([this] {
+      // Publish shader writes to subsequent accesses before creating fences.
+      glMemoryBarrier(GL_ALL_BARRIER_BITS);
+      if (on_write_completed_) on_write_completed_();
+      if (gl_write_read_sync_) {
+        *gl_write_read_sync_ = gl_context_->CreateSyncToken();
+      }
+    });
+  }
+}
+
+void Tensor::OpenGlBufferView::MaybeWaitForWrites() {
+  if (gl_context_->IsCurrent()) return;
+  if (pooled_buffer_) {
+    if (view_context_ == kPlatformGlContextNone) return;
+    if (pooled_buffer_->write_fence) {
+      // Keep the producer fence for later readers in other shared contexts.
+      glWaitSync(pooled_buffer_->write_fence, 0, GL_TIMEOUT_IGNORED);
+    } else if (*gl_write_read_sync_) {
+      (*gl_write_read_sync_)->WaitOnGpu();
+    }
+  } else if (GlContext::IsAnyContextCurrent() && *gl_write_read_sync_) {
+    (*gl_write_read_sync_)->WaitOnGpu();
+    gl_write_read_sync_->reset();
+  }
+}
+
 Tensor::OpenGlBufferView Tensor::GetOpenGlBufferReadView() const {
   ABSL_LOG_IF(FATAL, valid_ == kValidNone)
       << "Tensor must be written prior to read from.";
@@ -367,7 +645,8 @@ Tensor::OpenGlBufferView Tensor::GetOpenGlBufferReadView() const {
           glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, bytes(),
                            GL_MAP_INVALIDATE_BUFFER_BIT | GL_MAP_WRITE_BIT);
       ABSL_CHECK(ptr) << "glMapBufferRange failed: " << glGetError();
-      std::memcpy(ptr, cpu_buffer_, bytes());
+      CpuBufferHandle<const void> cpu_buffer_handle = AcquireCpuBufferHandle();
+      std::memcpy(ptr, cpu_buffer_handle.buffer<const void>(), bytes());
       glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
 
       if (prefer_ahwb_) {
@@ -386,16 +665,23 @@ Tensor::OpenGlBufferView Tensor::GetOpenGlBufferReadView() const {
           //
           // Not passing for the case when AHWB is not in use to avoid creation
           // of unnecessary sync object and memory leak.
-          use_ahwb_ ? &ssbo_read_ : nullptr,
+          ready_as_ahwb() ? &ssbo_read_ : nullptr,
 #else
           nullptr,
 #endif  // MEDIAPIPE_TENSOR_USE_AHWB
-          gl_context_.get(), &gl_write_read_sync_};
+          gl_context_.get(), &gl_write_read_sync_, nullptr,
+          pooled_opengl_buffer_.get()};
 }
 
 Tensor::OpenGlBufferView Tensor::GetOpenGlBufferWriteView(
-    uint64_t source_location_hash) const {
+    OpenGlBufferStorage storage, uint64_t source_location_hash) const {
   auto lock(std::make_unique<absl::MutexLock>(&view_mutex_));
+  ABSL_CHECK(!read_only_cpu_buffer_) << "Tensor CPU buffer is read-only.";
+#ifdef MEDIAPIPE_TENSOR_USE_AHWB
+  use_ahwb_ |= storage == OpenGlBufferStorage::kPreferAHardwareBuffer ||
+               storage ==
+                   OpenGlBufferStorage::kPreferAHardwareBufferWithPooledFallback;
+#endif
   TrackAhwbUsage(source_location_hash);
   if ((valid_ & kValidOpenGlBuffer) && gl_context_ != nullptr &&
       !gl_context_->IsCurrent() && GlContext::IsAnyContextCurrent()) {
@@ -405,32 +691,73 @@ Tensor::OpenGlBufferView Tensor::GetOpenGlBufferWriteView(
            "limited synchronization support when sharing OpenGl objects "
            "between multiple OpenGL contexts.";
   }
-  AllocateOpenGlBuffer();
+  AllocateOpenGlBuffer(
+      valid_ == kValidNone &&
+      (storage == OpenGlBufferStorage::kPooled ||
+       storage == OpenGlBufferStorage::kPreferAHardwareBufferWithPooledFallback));
   if (valid_ != 0) {
     ABSL_LOG_FIRST_N(ERROR, 1)
         << "Tensors are designed for single writes. Multiple writes to a "
            "Tensor instance are not supported and may lead to undefined "
            "behavior due to lack of synchronization.";
+    if (pooled_opengl_buffer_) pooled_opengl_buffer_->reusable = false;
   }
   valid_ = kValidOpenGlBuffer;
-  return {/*is_write_view=*/true, opengl_buffer_,
-          std::move(lock),
-          /*ssbo_read=*/nullptr,  gl_context_.get(),
-          &gl_write_read_sync_};
+  absl::AnyInvocable<void()> on_write_completed = nullptr;
+#ifdef MEDIAPIPE_TENSOR_USE_AHWB
+  // When the OpenGL buffer (`opengl_buffer_`) is backed by an external Android
+  // AHardwareBuffer (`ready_as_ahwb()` == true) mapped via
+  // glBufferStorageExternalEXT, compute shader writes on native mobile GPU
+  // drivers (e.g., Qualcomm Adreno) reside in GPU caches (GMEM/L2). Create a
+  // native EGL fence (`EGL_SYNC_NATIVE_FENCE_ANDROID`) as soon as the write
+  // view closes so these writes are flushed to external system memory before
+  // subsequent CPU, GPU, or AHWB reads, without capturing commands queued by
+  // later frames on a shared GL context.
+  if (ready_as_ahwb()) {
+    on_write_completed = [this]() { CreateEglSyncAndFd(); };
+  }
+#endif  // MEDIAPIPE_TENSOR_USE_AHWB
+  return {
+      /*is_write_view=*/true, opengl_buffer_,
+      std::move(lock),
+      /*ssbo_read=*/nullptr,  gl_context_.get(),
+      &gl_write_read_sync_,   std::move(on_write_completed),
+      pooled_opengl_buffer_.get()};
 }
 
-void Tensor::AllocateOpenGlBuffer() const {
+void Tensor::AllocateOpenGlBuffer(bool allow_pool) const {
   if (opengl_buffer_ == GL_INVALID_INDEX) {
     if (gl_context_ == nullptr) {
       gl_context_ = mediapipe::GlContext::GetCurrent();
     }
     ABSL_LOG_IF(FATAL, !gl_context_) << "GlContext is not bound to the thread.";
-    glGenBuffers(1, &opengl_buffer_);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, opengl_buffer_);
     if (!use_ahwb_ || !AllocateAhwbMapToSsbo()) {
-      glBufferData(GL_SHADER_STORAGE_BUFFER, bytes(), NULL, GL_STREAM_COPY);
+      if (allow_pool && !ready_as_ahwb() && gl_context_->IsCurrent()) {
+        pooled_opengl_buffer_ = kOpenGlBufferPool.Get(*gl_context_).Acquire(bytes());
+        if (pooled_opengl_buffer_) {
+          opengl_buffer_ = pooled_opengl_buffer_->name;
+        } else {
+          opengl_buffer_ = NewOpenGlBuffer(bytes(), /*verify_storage=*/false,
+                                           "DG Tensor SSBO fallback allocation");
+        }
+      } else {
+        opengl_buffer_ = NewOpenGlBuffer(bytes());
+      }
     }
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+  }
+}
+
+void Tensor::RecycleOpenGlBuffer(std::shared_ptr<PooledOpenGlBuffer> buffer) const {
+  // RunWithoutWaiting keeps the owner alive until the callback exits. The
+  // attachment and buffer themselves must not retain the owning context.
+  GlContext* owner = gl_context_.get();
+  auto recycle = [owner, buffer = std::move(buffer)]() mutable {
+    kOpenGlBufferPool.Get(*owner).Release(std::move(buffer));
+  };
+  if (owner->IsCurrent()) {
+    recycle();
+  } else {
+    owner->RunWithoutWaiting(std::move(recycle));
   }
 }
 #endif  // MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
@@ -455,6 +782,7 @@ void Tensor::Move(Tensor* src) {
   element_type_ = src->element_type();
   src->element_type_ = ElementType::kNone;  // Mark as invalidated.
   cpu_buffer_ = std::exchange(src->cpu_buffer_, nullptr);
+  read_only_cpu_buffer_ = std::move(src->read_only_cpu_buffer_);
   cpu_buffer_pool_ = std::move(src->cpu_buffer_pool_);
   cpu_buffer_from_pool_ = std::exchange(src->cpu_buffer_from_pool_, false);
   ahwb_tracking_key_ = src->ahwb_tracking_key_;
@@ -473,6 +801,7 @@ void Tensor::Move(Tensor* src) {
   opengl_buffer_ = src->opengl_buffer_;
   src->opengl_buffer_ = GL_INVALID_INDEX;
   gl_write_read_sync_ = std::move(src->gl_write_read_sync_);
+  pooled_opengl_buffer_ = std::move(src->pooled_opengl_buffer_);
 #endif  // MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
 #endif  // MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_30
 
@@ -554,6 +883,7 @@ absl::Status Tensor::Invalidate() {
     });
   }
 #endif  // MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_30
+  read_only_cpu_buffer_.reset();
   return absl::OkStatus();
 }
 
@@ -565,6 +895,7 @@ absl::Status Tensor::Invalidate() {
   GLuint cleanup_gl_fb = GL_INVALID_INDEX;
 #if MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
   GLuint cleanup_gl_buf = GL_INVALID_INDEX;
+  std::shared_ptr<PooledOpenGlBuffer> recycle_gl_buffer;
 #endif  // MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
 #endif  // MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_30
   {
@@ -577,13 +908,19 @@ absl::Status Tensor::Invalidate() {
     std::swap(cleanup_gl_tex, opengl_texture2d_);
     std::swap(cleanup_gl_fb, frame_buffer_);
 #if MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
-    std::swap(cleanup_gl_buf, opengl_buffer_);
+    recycle_gl_buffer = std::move(pooled_opengl_buffer_);
+    if (recycle_gl_buffer) {
+      opengl_buffer_ = GL_INVALID_INDEX;
+    } else {
+      std::swap(cleanup_gl_buf, opengl_buffer_);
+    }
 #endif  // MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
 #endif  // MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_30
   }
   // Do not hold the view mutex while invoking GlContext::RunWithoutWaiting,
   // since that method may acquire the context's own lock.
 #if MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
+  if (recycle_gl_buffer) RecycleOpenGlBuffer(std::move(recycle_gl_buffer));
   if (cleanup_gl_tex != GL_INVALID_INDEX || cleanup_gl_fb != GL_INVALID_INDEX ||
       cleanup_gl_buf != GL_INVALID_INDEX) {
     gl_context_->RunWithoutWaiting(
@@ -606,9 +943,38 @@ absl::Status Tensor::Invalidate() {
   if (webgpu_texture2d_) webgpu_texture2d_.Destroy();
 #endif  // MEDIAPIPE_USE_WEBGPU
   FreeCpuBuffer();
+  read_only_cpu_buffer_.reset();
   return absl::OkStatus();
 }
 #endif  // MEDIAPIPE_METAL_ENABLED
+
+#if MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
+absl::Status Tensor::ReadBackOpenGlBuffer(void* destination) const {
+  // TODO: avoid acquiring the GL context lock while holding the view mutex.
+  ABSL_RETURN_IF_ERROR(gl_context_->Run([this, destination]() -> absl::Status {
+    GLint previous_binding = 0;
+    glGetIntegerv(GL_COPY_READ_BUFFER_BINDING, &previous_binding);
+    glBindBuffer(GL_COPY_READ_BUFFER, opengl_buffer_);
+    const void* ptr =
+        glMapBufferRange(GL_COPY_READ_BUFFER, 0, bytes(), GL_MAP_READ_BIT);
+    if (ptr == nullptr) {
+      glBindBuffer(GL_COPY_READ_BUFFER, previous_binding);
+      return absl::InternalError("Failed to map the GL tensor buffer");
+    }
+    std::memcpy(destination, ptr, bytes());
+    const GLboolean intact = glUnmapBuffer(GL_COPY_READ_BUFFER);
+    glBindBuffer(GL_COPY_READ_BUFFER, previous_binding);
+    if (intact == GL_FALSE) {
+      return absl::InternalError("GL tensor buffer contents were invalidated");
+    }
+    return absl::OkStatus();
+  }));
+  if (prefer_ahwb_) {
+    MarkAhwbUsage();
+  }
+  return absl::OkStatus();
+}
+#endif  // MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
 
 absl::Status Tensor::ReadBackGpuToCpu() const {
   // GPU-to-CPU synchronization and read-back.
@@ -626,22 +992,8 @@ absl::Status Tensor::ReadBackGpuToCpu() const {
 
 #if MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_30
 #if MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
-  // TODO: we cannot just grab the GL context's lock while holding
-  // the view mutex here.
   if (valid_ & kValidOpenGlBuffer) {
-    gl_context_->Run([this]() {
-      glBindBuffer(GL_SHADER_STORAGE_BUFFER, opengl_buffer_);
-      const void* ptr = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, bytes(),
-                                         GL_MAP_READ_BIT);
-      std::memcpy(cpu_buffer_, ptr, bytes());
-      glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
-    });
-
-    if (prefer_ahwb_) {
-      // Next time Tensor is written, AHWB will be used.
-      MarkAhwbUsage();
-    }
-    return absl::OkStatus();
+    return ReadBackOpenGlBuffer(cpu_buffer_);
   }
 #endif  // MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
   // Transfer data from texture if not transferred from SSBO/MTLBuffer
@@ -724,11 +1076,22 @@ absl::Status Tensor::ReadBackGpuToCpu() const {
 }
 
 Tensor::CpuBufferHandle<const void> Tensor::AcquireCpuBufferHandle() const {
-  ABSL_LOG_IF(FATAL, valid_ == kValidNone)
-      << "Tensor must be written prior to read from.";
+  auto result = TryAcquireCpuBufferHandle();
+  ABSL_CHECK_OK(result.status());
+  return std::move(*result);
+}
+
+absl::StatusOr<Tensor::CpuBufferHandle<const void>>
+Tensor::TryAcquireCpuBufferHandle() const {
+  if (valid_ == kValidNone) {
+    return absl::FailedPreconditionError("Tensor must be written before reading");
+  }
+  if (read_only_cpu_buffer_) {
+    return CpuBufferHandle<const void>(read_only_cpu_buffer_.get(), nullptr);
+  }
 #ifdef MEDIAPIPE_TENSOR_USE_AHWB
   if (__builtin_available(android 26, *)) {
-    void* ptr = MapAhwbToCpuRead();
+    ABSL_ASSIGN_OR_RETURN(void* ptr, MapAhwbToCpuRead());
     if (ptr) {
       valid_ |= kValidCpu;
       return CpuBufferHandle<const void>(ptr, [ahwb = ahwb_.get()] {
@@ -738,23 +1101,52 @@ Tensor::CpuBufferHandle<const void> Tensor::AcquireCpuBufferHandle() const {
   }
 #endif  // MEDIAPIPE_TENSOR_USE_AHWB
 
-  ABSL_CHECK_OK(AllocateCpuBuffer()) << "AllocateCpuBuffer failed.";
+  ABSL_RETURN_IF_ERROR(AllocateCpuBuffer(/*allow_ahwb=*/false));
   if (!(valid_ & kValidCpu)) {
-    ABSL_CHECK_OK(ReadBackGpuToCpu()) << "ReadBackGpuToCpu failed.";
+    ABSL_RETURN_IF_ERROR(ReadBackGpuToCpu());
     valid_ |= kValidCpu;
   }
   return CpuBufferHandle<const void>(cpu_buffer_, nullptr);
 }
 
 Tensor::CpuReadView Tensor::GetCpuReadView() const {
+  auto result = TryGetCpuReadView();
+  ABSL_CHECK_OK(result.status());
+  return std::move(*result);
+}
+
+absl::StatusOr<Tensor::CpuReadView> Tensor::TryGetCpuReadView() const {
   auto lock = std::make_unique<absl::MutexLock>(&view_mutex_);
-  view_mutex_.AssertHeld();
-  return AcquireCpuBufferHandle().ToCpuView(std::move(lock));
+  ABSL_ASSIGN_OR_RETURN(auto handle, TryAcquireCpuBufferHandle());
+  return std::move(handle).ToCpuView(std::move(lock));
+}
+
+void Tensor::SetReadOnlyCpuBuffer(std::shared_ptr<const void> buffer) {
+  absl::MutexLock lock(&view_mutex_);
+  ABSL_CHECK_EQ(valid_, kValidNone);
+  ABSL_CHECK(buffer != nullptr);
+  read_only_cpu_buffer_ = std::move(buffer);
+  valid_ = kValidCpu;
+}
+
+absl::Status Tensor::CopyToCpuBuffer(void* destination, size_t capacity) const {
+  RET_CHECK_GE(capacity, bytes());
+  absl::MutexLock lock(&view_mutex_);
+#if MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
+  if ((valid_ & kValidOpenGlBuffer) && !(valid_ & kValidCpu) &&
+      !ready_as_ahwb()) {
+    return ReadBackOpenGlBuffer(destination);
+  }
+#endif
+  ABSL_ASSIGN_OR_RETURN(const auto source, TryAcquireCpuBufferHandle());
+  std::memcpy(destination, source.buffer<const void>(), bytes());
+  return absl::OkStatus();
 }
 
 Tensor::CpuWriteView Tensor::GetCpuWriteView(
     uint64_t source_location_hash) const {
   auto lock = std::make_unique<absl::MutexLock>(&view_mutex_);
+  ABSL_CHECK(!read_only_cpu_buffer_) << "Tensor CPU buffer is read-only.";
   TrackAhwbUsage(source_location_hash);
   ABSL_CHECK_OK(AllocateCpuBuffer()) << "AllocateCpuBuffer failed.";
   if (valid_ != 0) {
@@ -784,10 +1176,14 @@ Tensor::CpuWriteView Tensor::GetCpuWriteView(
   return {cpu_buffer_, std::move(lock)};
 }
 
-absl::Status Tensor::AllocateCpuBuffer() const {
+absl::Status Tensor::AllocateCpuBuffer(bool allow_ahwb) const {
   if (!cpu_buffer_) {
 #ifdef MEDIAPIPE_TENSOR_USE_AHWB
-    if (use_ahwb_ && AllocateAHardwareBuffer().ok()) return absl::OkStatus();
+    if (allow_ahwb && use_ahwb_ && AllocateAHardwareBuffer().ok()) {
+      return absl::OkStatus();
+    }
+#else
+    static_cast<void>(allow_ahwb);
 #endif  // MEDIAPIPE_TENSOR_USE_AHWB
 #if MEDIAPIPE_METAL_ENABLED
     // AllocateVirtualMemory allocates memory aligned to the size of a virtual

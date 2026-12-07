@@ -181,6 +181,7 @@ cc_library(
         "//mediapipe/framework/port:ret_check",
         "//mediapipe/gpu:gl_base_hdr",
         "//mediapipe/gpu:gl_context",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/synchronization",
     ],
@@ -221,8 +222,12 @@ cc_library(
     ],
     deps = [
         "//mediapipe/framework/port:ret_check",
-        "//mediapipe/framework/port:statusor",
+        "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
     ],
 )
 
@@ -631,6 +636,9 @@ cc_library(
             "-fobjc-arc",  # enable reference-counting
         ],
         "//conditions:default": [],
+    }) + select({
+        "//mediapipe/framework:android_no_jni": ["-DMEDIAPIPE_DISABLE_SSBO_POOL_TRACING"],
+        "//conditions:default": [],
     }),
     linkopts = select({
         "//mediapipe:apple": [
@@ -646,12 +654,11 @@ cc_library(
         ":cpu_buffer_pool",
         "//mediapipe/framework:memory_manager",
         "//mediapipe/framework:port",
-        "//mediapipe/framework/deps:no_destructor",
         "//mediapipe/framework/port:aligned_malloc_and_free",
         "//mediapipe/framework/port:ret_check",
-        "//mediapipe/framework/port:status",
         "//mediapipe/gpu/webgpu:webgpu_check",
         "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/functional:any_invocable",
@@ -660,6 +667,8 @@ cc_library(
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/memory",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/synchronization",
@@ -692,7 +701,11 @@ cc_library(
         "//conditions:default": [
             "//mediapipe/gpu:gl_base",
             "//mediapipe/gpu:gl_context",
+            "//mediapipe/gpu:gpu_buffer_format",
         ],
+    }) + select({
+        "//mediapipe/framework:android_no_jni": [],
+        "//conditions:default": ["//mediapipe/framework/port:android_trace_section"],
     }),
 )
 

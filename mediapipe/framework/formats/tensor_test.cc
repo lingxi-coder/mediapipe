@@ -1,7 +1,9 @@
 #include "mediapipe/framework/formats/tensor.h"
 
+#include <array>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -100,7 +102,45 @@ TEST(Cpu, TestViewMove) {
   EXPECT_EQ(v1.buffer<float>(), nullptr);  // NOLINT
 }
 
+TEST(Cpu, TryReadViewReportsUnwrittenTensor) {
+  Tensor tensor(Tensor::ElementType::kFloat32, Tensor::Shape{2});
+  EXPECT_EQ(tensor.TryGetCpuReadView().status().code(),
+            absl::StatusCode::kFailedPrecondition);
+  {
+    auto write = tensor.GetCpuWriteView();
+    write.buffer<float>()[0] = 0.25f;
+  }
+  auto read = tensor.TryGetCpuReadView();
+  ASSERT_TRUE(read.ok()) << read.status();
+  EXPECT_EQ(read->buffer<float>()[0], 0.25f);
+}
+
+TEST(Cpu, ReadOnlyStorageSurvivesTensorMove) {
+  auto storage = std::make_shared<std::array<float, 2>>(
+      std::array<float, 2>{0.25f, 0.75f});
+  std::weak_ptr<const void> owner = storage;
+  const float* address = storage->data();
+  Tensor source(Tensor::ElementType::kFloat32, Tensor::Shape{2});
+  source.SetReadOnlyCpuBuffer(
+      std::shared_ptr<const void>(std::move(storage), address));
+  {
+    Tensor moved(std::move(source));
+    ASSERT_FALSE(owner.expired());
+    {
+      auto view = moved.GetCpuReadView();
+      EXPECT_EQ(view.buffer<float>(), address);
+    }
+    std::array<float, 2> copied{};
+    EXPECT_TRUE(moved.CopyToCpuBuffer(copied.data(), sizeof(copied)).ok());
+    EXPECT_EQ(copied, (std::array<float, 2>{0.25f, 0.75f}));
+  }
+  EXPECT_TRUE(owner.expired());
+}
+
 TEST(TensorCpuPoolTest, DestroyedTensorReturnsBufferToPoolAndIsReused) {
+#if MEDIAPIPE_METAL_ENABLED
+  GTEST_SKIP() << "Metal-compatible tensors use page-aligned virtual memory";
+#endif
   MemoryManager mm(/*cpu_buffer_pool_capacity=*/2);
   void* first_ptr = nullptr;
   {
@@ -141,6 +181,65 @@ TEST(General, PreferAhwbHasNoEffectIfAhwbsAreNotSupported) {
     EXPECT_FALSE(tensor.ready_as_ahwb());
   }
 }
+
+#if MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
+TEST(TensorGlBufferPoolTest, ReusesReleasedBufferAcrossSharedContexts) {
+  auto producer = GlContext::Create(nullptr, /*create_thread=*/true);
+  if (!producer.ok()) GTEST_SKIP() << producer.status();
+  const auto& context = *producer;
+  if (context->gl_major_version() < 3 ||
+      (context->gl_major_version() == 3 && context->gl_minor_version() < 1)) {
+    GTEST_SKIP() << "OpenGL ES 3.1 is required";
+  }
+  auto reader_a = GlContext::Create(*context, /*create_thread=*/true);
+  auto reader_b = GlContext::Create(*context, /*create_thread=*/true);
+  ASSERT_TRUE(reader_a.ok()) << reader_a.status();
+  ASSERT_TRUE(reader_b.ok()) << reader_b.status();
+
+  using Storage = Tensor::OpenGlBufferStorage;
+  const Tensor::Shape shape{4};
+  auto first = std::make_unique<Tensor>(Tensor::ElementType::kFloat32, shape);
+  const std::array<float, 4> input{0, 0.25f, 0.5f, 1};
+  GLuint first_name = 0;
+  context->Run([&] {
+    auto view = first->GetOpenGlBufferWriteView(Storage::kPooled);
+    first_name = view.name();
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, first_name);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, first->bytes(), input.data());
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+  });
+  ASSERT_NE(first_name, 0);
+  for (auto* reader : {reader_a->get(), reader_b->get()}) {
+    reader->Run([&] {
+      auto view = first->GetOpenGlBufferReadView();
+      EXPECT_EQ(view.name(), first_name);
+      glBindBuffer(GL_COPY_READ_BUFFER, view.name());
+      const void* data = glMapBufferRange(GL_COPY_READ_BUFFER, 0,
+                                          first->bytes(), GL_MAP_READ_BIT);
+      ASSERT_NE(data, nullptr);
+      EXPECT_EQ(std::memcmp(data, input.data(), first->bytes()), 0);
+      EXPECT_EQ(glUnmapBuffer(GL_COPY_READ_BUFFER), GL_TRUE);
+      glBindBuffer(GL_COPY_READ_BUFFER, 0);
+    });
+  }
+
+  Tensor second(Tensor::ElementType::kFloat32, shape);
+  context->Run([&] {
+    auto view = second.GetOpenGlBufferWriteView(Storage::kPooled);
+    EXPECT_NE(view.name(), first_name);
+  });
+
+  first.reset();
+  (*reader_a)->Run([] { glFinish(); });
+  (*reader_b)->Run([] { glFinish(); });
+  context->Run([&] {
+    glFinish();
+    Tensor next(Tensor::ElementType::kFloat32, shape);
+    auto view = next.GetOpenGlBufferWriteView(Storage::kPooled);
+    EXPECT_EQ(view.name(), first_name);
+  });
+}
+#endif  // MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
 
 }  // namespace mediapipe
 
