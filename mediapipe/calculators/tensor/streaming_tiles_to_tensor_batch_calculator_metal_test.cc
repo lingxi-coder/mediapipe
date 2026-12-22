@@ -24,6 +24,7 @@
 
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -40,6 +41,7 @@
 #include "mediapipe/framework/port/status_matchers.h"
 #include "mediapipe/gpu/gpu_buffer.h"
 #include "mediapipe/gpu/gpu_shared_data_internal.h"
+#include "mediapipe/objc/util.h"
 #include "mediapipe/util/image_test_utils.h"
 
 namespace mediapipe {
@@ -112,8 +114,11 @@ absl::Status RunZeroCopy(std::shared_ptr<GpuResources> gpu_resources,
     input = CreateTestRgba8GpuBuffer(in_w, in_h);
   } else if (input_format == GpuBufferFormat::kBGRA32) {
     // Materialize a native CVPixelBuffer while preserving the RGB values.
-    GpuBuffer rgba = CreateTestRgba8GpuBuffer(in_w, in_h);
-    input = GpuBuffer(GetCVPixelBufferRef(rgba));
+    ABSL_ASSIGN_OR_RETURN(
+        auto pixel_buffer,
+        CreateCVPixelBufferCopyingImageFrame(
+            CreateTestRgba8ImageFrame(in_w, in_h)));
+    input = GpuBuffer(std::move(pixel_buffer));
   } else {
     input = GpuBuffer(in_w, in_h, input_format);
   }

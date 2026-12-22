@@ -1,4 +1,5 @@
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
 #include "mediapipe/framework/formats/tensor.h"
 
 #ifdef MEDIAPIPE_TENSOR_USE_AHWB
@@ -269,13 +270,14 @@ bool Tensor::AllocateAhwbMapToSsbo() const {
       // would read from a null or stale `cpu_buffer_`. An AHWB allocated by
       // this call holds no data, so there is nothing to copy.
       if (had_ahwb && (valid_ & (kValidAHardwareBuffer | kValidCpu))) {
-        void* src = MapAhwbToCpuRead();
-        ABSL_CHECK(src) << "MapAhwbToCpuRead failed.";
+        auto src = MapAhwbToCpuRead();
+        ABSL_CHECK_OK(src.status()) << "MapAhwbToCpuRead failed.";
+        ABSL_CHECK(*src);
         // AllocateCpuBuffer() returns early without allocating host memory
         // while `use_ahwb_` is set; this Tensor is no longer AHWB backed.
         use_ahwb_ = false;
         ABSL_CHECK_OK(AllocateCpuBuffer()) << "AllocateCpuBuffer failed.";
-        std::memcpy(cpu_buffer_, src, bytes());
+        std::memcpy(cpu_buffer_, *src, bytes());
         ABSL_CHECK_OK(ahwb_->Unlock()) << "Unlock of AHWB failed.";
         valid_ |= kValidCpu;
       }
@@ -311,7 +313,11 @@ void Tensor::MoveCpuOrSsboToAhwb() const {
                                          GL_MAP_READ_BIT);
       std::memcpy(*dest, src, bytes());
       glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
-      glDeleteBuffers(1, &opengl_buffer_);
+      if (pooled_opengl_buffer_) {
+        RecycleOpenGlBuffer(std::move(pooled_opengl_buffer_));
+      } else {
+        glDeleteBuffers(1, &opengl_buffer_);
+      }
     });
     opengl_buffer_ = GL_INVALID_INDEX;
     gl_context_ = nullptr;
@@ -433,19 +439,18 @@ absl::Status Tensor::ReleaseAhwbStuff() {
   return absl::OkStatus();
 }
 
-void* Tensor::MapAhwbToCpuRead() const {
+absl::StatusOr<void*> Tensor::MapAhwbToCpuRead() const {
   if (ahwb_ != nullptr) {
     if (!(valid_ & kValidCpu) && (valid_ & kValidAHardwareBuffer)) {
-      ABSL_CHECK_GT(ahwb_usages_.size(), 0);
+      if (ahwb_usages_.empty()) {
+        return absl::FailedPreconditionError("No AHWB writer was recorded");
+      }
       // ahwb_usages_.size() can be greater than one and can contain reader
       // and writer usages, see b/349348621.
       CompleteAndEraseUsages(ahwb_usages_);
     }
-    auto ptr =
-        ahwb_->Lock(HardwareBufferSpec::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
-                    write_complete_fence_fd_.Release());
-    ABSL_CHECK_OK(ptr) << "Lock of AHWB failed";
-    return *ptr;
+    return ahwb_->Lock(HardwareBufferSpec::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
+                       write_complete_fence_fd_.Release());
   }
   return nullptr;
 }
@@ -490,7 +495,7 @@ bool Tensor::AllocateAhwbMapToSsbo() const { return false; }
 bool Tensor::InsertAhwbToSsboFence() const { return false; }
 void Tensor::MoveAhwbStuff(Tensor* src) {}
 absl::Status Tensor::ReleaseAhwbStuff() { return absl::OkStatus(); }
-void* Tensor::MapAhwbToCpuRead() const { return nullptr; }
+absl::StatusOr<void*> Tensor::MapAhwbToCpuRead() const { return nullptr; }
 void* Tensor::MapAhwbToCpuWrite() const { return nullptr; }
 void Tensor::TrackAhwbUsage(uint64_t key) const {}
 void Tensor::MarkAhwbUsage() const {}

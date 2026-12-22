@@ -263,10 +263,7 @@ class InferenceCalculatorNodeImpl : public NodeImpl<Intf, Impl> {
       }
       const auto& input_tensors = *InferenceCalculator::kInTensors(cc);
       RET_CHECK(!input_tensors.empty());
-      ABSL_ASSIGN_OR_RETURN(
-          auto output_tensors,
-          RemapAndProcessTensors(cc, MakeTensorSpan(input_tensors)));
-      return SendOutputTensors(cc, std::move(output_tensors));
+      return ProcessTensors(cc, MakeTensorSpan(input_tensors));
     }
     // Using new direct Tensor inputs; return early if any empty streams.
     for (int i = 0; i < InferenceCalculator::kInTensor(cc).Count(); ++i) {
@@ -275,11 +272,8 @@ class InferenceCalculatorNodeImpl : public NodeImpl<Intf, Impl> {
       }
     }
 
-    ABSL_ASSIGN_OR_RETURN(
-        auto output_tensors,
-        RemapAndProcessTensors(
-            cc, MakeTensorSpan(InferenceCalculator::kInTensor(cc))));
-    return SendOutputTensors(cc, std::move(output_tensors));
+    return ProcessTensors(cc,
+                          MakeTensorSpan(InferenceCalculator::kInTensor(cc)));
   }
 
  protected:
@@ -313,19 +307,28 @@ class InferenceCalculatorNodeImpl : public NodeImpl<Intf, Impl> {
   virtual absl::StatusOr<std::vector<Tensor>> Process(
       CalculatorContext* cc, const TensorSpan& tensor_span) = 0;
 
+  virtual absl::Status HandleInferenceError(CalculatorContext* cc,
+                                            const absl::Status& status) {
+    return status;
+  }
+
  private:
   // Remaps input tensors according to the IO map, runs inference, and remaps
   // output tensors.
-  absl::StatusOr<std::vector<Tensor>> RemapAndProcessTensors(
+  absl::Status ProcessTensors(
       CalculatorContext* cc, const TensorSpan& input_tensors) {
     RET_CHECK(io_mapper_ != nullptr)
         << "IO mapper is not initialized. MaybeUpdateIoMapping must be called "
            "prior to Process.";
     ABSL_ASSIGN_OR_RETURN(const TensorSpan input_tensors_remapped,
                           io_mapper_->RemapInputTensors(input_tensors));
-    ABSL_ASSIGN_OR_RETURN(std::vector<Tensor> output_tensors,
-                          Process(cc, input_tensors_remapped));
-    return io_mapper_->RemapOutputTensors(std::move(output_tensors));
+    auto output_tensors = Process(cc, input_tensors_remapped);
+    if (!output_tensors.ok()) {
+      return HandleInferenceError(cc, output_tensors.status());
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        auto remapped, io_mapper_->RemapOutputTensors(std::move(*output_tensors)));
+    return SendOutputTensors(cc, std::move(remapped));
   }
 
   // Send output tensors into the proper output streams, regardless of how

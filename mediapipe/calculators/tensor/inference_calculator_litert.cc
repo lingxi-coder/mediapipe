@@ -71,6 +71,8 @@ using LiteRtOptions = InferenceCalculatorOptions::Delegate::LiteRt;
 
 namespace {
 constexpr char kGpuPerformanceCores[] = "GPU_PERFORMANCE_CORES";
+constexpr char kDroppedInput[] = "DROPPED";
+constexpr char kNpuModel[] = "NPU_MODEL";
 
 #if defined(__ANDROID__) && !MEDIAPIPE_DISABLE_GPU
 std::string CpuList(const cpu_set_t& cpus) {
@@ -226,6 +228,8 @@ class InferenceCalculatorLiteRtImpl
  private:
   absl::StatusOr<std::vector<Tensor>> Process(
       CalculatorContext* cc, const TensorSpan& tensor_span) override;
+  absl::Status HandleInferenceError(CalculatorContext* cc,
+                                    const absl::Status& status) override;
   absl::StatusOr<std::vector<Tensor>> RunInference(
       CalculatorContext* cc, const TensorSpan& tensor_span);
   absl::Status OpenNextBackend(CalculatorContext* cc);
@@ -274,15 +278,27 @@ absl::Status InferenceCalculatorLiteRtImpl::UpdateContract(
   ABSL_RETURN_IF_ERROR(TensorContractCheck(cc));
 
   const auto& options = cc->Options<mediapipe::InferenceCalculatorOptions>();
+  const auto& litert = options.delegate().litert();
   RET_CHECK(!options.model_path().empty() ^ kSideInModel(cc).IsConnected())
       << "Either model as side packet or model path in options is required.";
+  if (cc->InputSidePackets().HasTag(kNpuModel)) {
+    RET_CHECK(litert.sequential_fallback() &&
+              litert.npu().has_precompiled_model_path())
+        << "NPU_MODEL requires sequential fallback with a precompiled model.";
+    cc->InputSidePackets().Tag(kNpuModel).Set<TfLiteModelPtr>();
+  }
 
   cc->UseService(kMemoryManagerService).Optional();
   cc->UseService(kLiteRtService).Optional();
   if (cc->InputSidePackets().HasTag(kGpuPerformanceCores)) {
     cc->InputSidePackets().Tag(kGpuPerformanceCores).Set<std::string>();
   }
-  const auto& litert = options.delegate().litert();
+  if (cc->InputSidePackets().HasTag(kLiteRtTestFenceTimeoutAfter)) {
+    cc->InputSidePackets().Tag(kLiteRtTestFenceTimeoutAfter).Set<int>();
+  }
+  if (cc->Outputs().HasTag(kDroppedInput)) {
+    cc->Outputs().Tag(kDroppedInput).Set<bool>();
+  }
   if (litert.has_gpu()) {
 #if MEDIAPIPE_DISABLE_GPU
     if (!litert.sequential_fallback()) {
@@ -301,6 +317,10 @@ absl::Status InferenceCalculatorLiteRtImpl::UpdateContract(
 absl::Status InferenceCalculatorLiteRtImpl::Open(CalculatorContext* cc) {
   const auto& options =
       cc->Options<InferenceCalculatorOptions>().delegate().litert();
+  if (cc->Outputs().HasTag(kDroppedInput)) {
+    RET_CHECK(GetInputOutputConfig(cc).feedback_tensor_links().empty())
+        << "Dropping unready inputs requires stateless inference.";
+  }
 #if defined(__ANDROID__) && !MEDIAPIPE_DISABLE_GPU
   if (cc->InputSidePackets().HasTag(kGpuPerformanceCores)) {
     gpu_thread_affinity_.emplace(
@@ -405,8 +425,13 @@ absl::Status InferenceCalculatorLiteRtImpl::OpenNextBackend(
 
 absl::StatusOr<std::vector<Tensor>> InferenceCalculatorLiteRtImpl::Process(
     CalculatorContext* cc, const TensorSpan& tensor_span) {
+  const AndroidTraceSection selected_trace(
+      use_gpu_ && AndroidTraceSection::Enabled()
+          ? absl::StrCat("DG GPU selected ", cc->InputTimestamp().Value()).c_str()
+          : nullptr);
   auto result = RunInference(cc, tensor_span);
-  while (!result.ok() && !pending_backends_.empty()) {
+  while (!result.ok() && !pending_backends_.empty() &&
+         !InferenceRunnerLiteRt::IsInputFenceFailure(result.status())) {
     ABSL_LOG(WARNING) << "LiteRT " << selected_backend_
                       << " inference failed: " << result.status();
 #if defined(__ANDROID__) && !MEDIAPIPE_DISABLE_GPU
@@ -423,6 +448,20 @@ absl::StatusOr<std::vector<Tensor>> InferenceCalculatorLiteRtImpl::Process(
     reported_backend_ = true;
   }
   return result;
+}
+
+absl::Status InferenceCalculatorLiteRtImpl::HandleInferenceError(
+    CalculatorContext* cc, const absl::Status& status) {
+  if (!InferenceRunnerLiteRt::IsInputFenceFailure(status) ||
+      !cc->Outputs().HasTag(kDroppedInput)) {
+    return status;
+  }
+  const Timestamp timestamp = cc->InputTimestamp();
+  ABSL_LOG_EVERY_N_SEC(WARNING, 5)
+      << "LiteRT dropped unready input at " << timestamp.Value() << ": "
+      << status;
+  cc->Outputs().Tag(kDroppedInput).AddPacket(MakePacket<bool>(true).At(timestamp));
+  return absl::OkStatus();
 }
 
 absl::StatusOr<std::vector<Tensor>> InferenceCalculatorLiteRtImpl::RunInference(
@@ -470,13 +509,21 @@ absl::StatusOr<std::unique_ptr<InferenceRunner>>
 InferenceCalculatorLiteRtImpl::CreateInferenceRunner(CalculatorContext* cc,
                                                      LiteRtOptions litert) {
   const auto& options = cc->Options<mediapipe::InferenceCalculatorOptions>();
-  ABSL_ASSIGN_OR_RETURN(
-      auto model_packet,
-      litert.sequential_fallback() && litert.npu().has_precompiled_model_path()
-          ? TfLiteModelLoader::LoadFromPath(
-                cc->GetResources(), litert.npu().precompiled_model_path(),
-                options.try_mmap_model())
-          : GetModelAsPacket(cc));
+  auto load_model = [&]() -> absl::StatusOr<api2::Packet<TfLiteModelPtr>> {
+    if (!litert.sequential_fallback() || !litert.npu().has_precompiled_model_path()) {
+      return GetModelAsPacket(cc);
+    }
+    if (cc->InputSidePackets().HasTag(kNpuModel)) {
+      const auto& packet = cc->InputSidePackets().Tag(kNpuModel);
+      if (packet.IsEmpty() || !packet.Get<TfLiteModelPtr>()) {
+        return absl::UnavailableError("The precompiled NPU model could not be loaded");
+      }
+      return api2::FromOldPacket(packet).As<TfLiteModelPtr>();
+    }
+    return TfLiteModelLoader::LoadFromPath(
+        cc->GetResources(), litert.npu().precompiled_model_path(), options.try_mmap_model());
+  };
+  ABSL_ASSIGN_OR_RETURN(auto model_packet, load_model());
 
   LiteRtSystemHandles system_handles;
   if (cc->Service(kLiteRtService).IsAvailable()) {

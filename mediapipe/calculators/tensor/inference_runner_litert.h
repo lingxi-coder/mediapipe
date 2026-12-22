@@ -75,6 +75,9 @@
 
 namespace mediapipe {
 
+inline constexpr char kLiteRtTestFenceTimeoutAfter[] =
+    "TEST_NPU_INPUT_FENCE_TIMEOUT_AFTER";
+
 // Forward declaration of GlContext for when the full header is not included.
 // This is necessary because GlContext is used in the Create() signature.
 #if !(MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_30)
@@ -102,6 +105,9 @@ class InferenceRunnerLiteRt : public InferenceRunner {
 #endif  // MEDIAPIPE_METAL_ENABLED
       std::optional<litert::Options> litert_options = std::nullopt,
       LiteRtSystemHandles system_handles = {});
+
+  // A failed producer fence makes the input unsafe for every delegate.
+  static bool IsInputFenceFailure(const absl::Status& status);
 
   absl::StatusOr<std::vector<Tensor>> Run(
       CalculatorContext* cc, const TensorSpan& tensor_span) override;
@@ -252,6 +258,7 @@ class InferenceRunnerLiteRt : public InferenceRunner {
   struct DmaBufInput;
   std::vector<std::unique_ptr<DmaBufInput>> dma_buf_inputs_;
   bool dma_buf_import_failed_ = false;
+  int test_fence_waits_remaining_ = -1;
 #endif  // MEDIAPIPE_TENSOR_USE_AHWB
 
 #if MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
@@ -320,11 +327,9 @@ class InferenceRunnerLiteRt : public InferenceRunner {
   // Creates an input tensor buffer from host memory where the LiteRT buffer is
   // backed by MP tensor memory (zero-copy).
   absl::StatusOr<litert::TensorBuffer> CreateCpuInputTensorBufferFromMpTensor(
-      const Tensor& mp_input_tensor,
+      const Tensor& tensor, Tensor::CpuReadView input_view,
       const litert::RankedTensorType& tensor_type, size_t alignment,
-      std::vector<InferenceRunnerLiteRt::MpTensorReadView>&
-          mp_input_tensor_views,
-      std::vector<std::unique_ptr<Tensor>>& mp_aligned_input_tensors);
+      InferenceRunContext& ctx);
 
   // Creates an output tensor buffer from host memory where the LiteRT buffer is
   // backed by MP tensor memory (zero-copy).
@@ -374,8 +379,7 @@ class InferenceRunnerLiteRt : public InferenceRunner {
   // Creates an input tensor buffer for the given buffer type.
   absl::StatusOr<litert::TensorBuffer> CreateInputTensorBufferFromMpTensor(
       litert::TensorBufferType buffer_type, const Tensor& tensor,
-      const litert::RankedTensorType& tensor_type, size_t alignment,
-      InferenceRunContext& ctx);
+      const litert::RankedTensorType& tensor_type, InferenceRunContext& ctx);
 
   // Creates an output tensor buffer for the given buffer type.
   absl::StatusOr<litert::TensorBuffer> CreateOutputTensorBufferFromMpTensor(
@@ -402,6 +406,10 @@ class InferenceRunnerLiteRt : public InferenceRunner {
   std::shared_ptr<litert::Environment> environment_;
   std::unique_ptr<litert::CompiledModel> compiled_model_;
   bool run_async_ = false;
+#if defined(__ANDROID__) && \
+    MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
+  bool pool_gl_outputs_ = false;
+#endif
 
   int signature_index_ = -1;
 

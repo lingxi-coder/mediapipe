@@ -66,6 +66,7 @@ public class ExternalTextureRenderer {
   private int frameUniform;
   private int textureTransformUniform;
   private float[] textureTransformMatrix = new float[16];
+  private final float[] outputToInput = new float[16];
   private boolean flipY;
   private int rotation = Surface.ROTATION_0;
   private boolean doExplicitCpuSync = true;
@@ -106,7 +107,6 @@ public class ExternalTextureRenderer {
   /** The transform from the converted frame's coordinates to the external texture. */
   public float[] getOutputTextureTransform(SurfaceTexture surfaceTexture) {
     surfaceTexture.getTransformMatrix(textureTransformMatrix);
-    float[] outputToInput = new float[16];
     Matrix.setIdentityM(outputToInput, 0);
     Matrix.translateM(outputToInput, 0, 0.5f, 0.5f, 0.0f);
     if (flipY) {
@@ -135,21 +135,28 @@ public class ExternalTextureRenderer {
    * <p>NOTE: Calls {@link SurfaceTexture#updateTexImage()} on passed surface texture.
    */
   public void render(SurfaceTexture surfaceTexture) {
+    render(surfaceTexture, true);
+  }
+
+  /** Renders with parameters already set when the caller owns the external texture. */
+  public void render(SurfaceTexture surfaceTexture, boolean setTextureParameters) {
     GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
 
     GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
     ShaderUtil.checkGlError("glActiveTexture");
     surfaceTexture.updateTexImage(); // This implicitly binds the texture.
     surfaceTexture.getTransformMatrix(textureTransformMatrix);
-    GLES20.glTexParameteri(
-        GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
-    GLES20.glTexParameteri(
-        GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
-    GLES20.glTexParameteri(
-        GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
-    GLES20.glTexParameteri(
-        GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-    ShaderUtil.checkGlError("glTexParameteri");
+    if (setTextureParameters) {
+      GLES20.glTexParameteri(
+          GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+      GLES20.glTexParameteri(
+          GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+      GLES20.glTexParameteri(
+          GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+      GLES20.glTexParameteri(
+          GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+      ShaderUtil.checkGlError("glTexParameteri");
+    }
 
     GLES20.glUseProgram(program);
     ShaderUtil.checkGlError("glUseProgram");

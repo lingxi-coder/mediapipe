@@ -300,7 +300,7 @@ absl::Status CopyMpTensorToLiteRtBuffer(const Tensor& mp_tensor,
   RET_CHECK_EQ(litert_tensor_size_bytes, tensor_size_bytes) << absl::StrFormat(
       "Tensor size differs between LiteRt and MP: %ld != %ld",
       litert_tensor_size_bytes, tensor_size_bytes);
-  auto mp_tensor_view = mp_tensor.GetCpuReadView();
+  ABSL_ASSIGN_OR_RETURN(auto mp_tensor_view, mp_tensor.TryGetCpuReadView());
   LITERT_ASSIGN_OR_RETURN(
       auto lock_and_addr,
       litert::TensorBufferScopedLock::Create(
@@ -341,7 +341,7 @@ absl::StatusOr<litert::TensorBuffer> CreateStringInputTensorBuffer(
          "not kChar.";
   std::string str;
   if (mp_tensor.bytes() > 0) {
-    auto read_view = mp_tensor.GetCpuReadView();
+    ABSL_ASSIGN_OR_RETURN(auto read_view, mp_tensor.TryGetCpuReadView());
     const char* buffer = read_view.buffer<char>();
     RET_CHECK(buffer) << "Char-typed input tensor buffer is null.";
     str.assign(buffer, mp_tensor.shape().num_elements());

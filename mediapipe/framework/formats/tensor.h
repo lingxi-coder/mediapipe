@@ -32,6 +32,7 @@
 #include "absl/base/thread_annotations.h"   // from @com_google_absl
 #include "absl/functional/any_invocable.h"   // from @com_google_absl
 #include "absl/status/status.h"             // from @com_google_absl
+#include "absl/status/statusor.h"           // from @com_google_absl
 #include "absl/strings/string_view.h"       // from @com_google_absl
 #include "absl/synchronization/mutex.h"     // from @com_google_absl
 #include "mediapipe/framework/formats/cpu_buffer_pool.h"
@@ -82,6 +83,13 @@
 #endif  // MEDIAPIPE_USE_WEBGPU
 
 namespace mediapipe {
+
+#if MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
+namespace tensor_internal {
+struct PooledOpenGlBuffer;
+}  // namespace tensor_internal
+#endif
+
 // Tensor is a container of multi-dimensional data that supports sharing the
 // content across different backends and APIs, currently: CPU / Metal / OpenGL.
 // Texture2DView is limited to 4 dimensions.
@@ -223,6 +231,8 @@ class Tensor {
   };
   using CpuReadView = CpuView<const void>;
   CpuReadView GetCpuReadView() const;
+  // Reports CPU allocation and readback failures to callers that can recover.
+  absl::StatusOr<CpuReadView> TryGetCpuReadView() const;
 
   // Publishes externally owned, contiguous CPU data on an unwritten tensor.
   // The pointer must be aligned for the tensor's element type and cover bytes()
@@ -402,35 +412,11 @@ class Tensor {
       gl_context_ = std::exchange(src.gl_context_, nullptr);
       gl_write_read_sync_ = std::exchange(src.gl_write_read_sync_, nullptr);
       on_write_completed_ = std::exchange(src.on_write_completed_, nullptr);
+      pooled_buffer_ = std::exchange(src.pooled_buffer_, nullptr);
+      view_context_ = src.view_context_;
     }
 
-    ~OpenGlBufferView() {
-      if (!is_write_view_) {
-        // Read view destruction.
-        if (ssbo_read_) {
-          // TODO: update tensor to properly handle cases when
-          // multiple views were requested multiple sync fence may be needed.
-          *ssbo_read_ = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-        }
-      } else {
-        if (gl_context_ != nullptr &&
-            (gl_write_read_sync_ != nullptr || on_write_completed_)) {
-          // Ensure that all GPU memory modifications made by compute shaders or
-          // rendering commands to this buffer are visible across all GL
-          // pipeline resources and contexts before generating the
-          // synchronization tokens.
-          gl_context_->Run([this] {
-            glMemoryBarrier(GL_ALL_BARRIER_BITS);
-            if (on_write_completed_) {
-              on_write_completed_();
-            }
-            if (gl_write_read_sync_ != nullptr) {
-              *gl_write_read_sync_ = gl_context_->CreateSyncToken();
-            }
-          });
-        }
-      }
-    }
+    ~OpenGlBufferView();
 
    protected:
     friend class Tensor;
@@ -440,33 +426,10 @@ class Tensor {
                      std::unique_ptr<absl::MutexLock>&& lock, GLsync* ssbo_read,
                      GlContext* gl_context,
                      std::shared_ptr<GlSyncPoint>* gl_write_read_sync,
-                     absl::AnyInvocable<void()> on_write_completed = nullptr)
-        : View(std::move(lock)),
-          is_write_view_(is_write_view),
-          name_(name),
-          ssbo_read_(ssbo_read),
-          gl_context_(gl_context),
-          gl_write_read_sync_(gl_write_read_sync),
-          on_write_completed_(std::move(on_write_completed)) {
-      if (!is_write_view) {
-        MaybeWaitForWrites();
-      }
-    }
+                     absl::AnyInvocable<void()> on_write_completed,
+                     tensor_internal::PooledOpenGlBuffer* pooled_buffer);
 
-    void MaybeWaitForWrites() {
-      if (gl_context_->IsCurrent()) {
-        // Sync is not needed if the view is requested on the same context where
-        // the write view was requested.
-        return;
-      }
-      if (GlContext::IsAnyContextCurrent() && *gl_write_read_sync_ != nullptr) {
-        // In case the read view is requested on a different context than the
-        // one where the write view was requested, we need to wait for the
-        // write sync point to be reached.
-        (*gl_write_read_sync_)->WaitOnGpu();
-        gl_write_read_sync_->reset();
-      }
-    }
+    void MaybeWaitForWrites();
 
     bool is_write_view_;
     GLuint name_;
@@ -474,6 +437,8 @@ class Tensor {
     GlContext* gl_context_;
     std::shared_ptr<GlSyncPoint>* gl_write_read_sync_;
     absl::AnyInvocable<void()> on_write_completed_;
+    tensor_internal::PooledOpenGlBuffer* pooled_buffer_;
+    PlatformGlContext view_context_;
   };
   // A valid OpenGL context must be bound to the calling thread due to possible
   // GPU resource allocation.
@@ -492,14 +457,21 @@ class Tensor {
   //    memory barriers are currentlyh NOT manged by the Tensor class and must
   //    be handled externally.
   OpenGlBufferView GetOpenGlBufferReadView() const;
-  enum class OpenGlBufferStorage { kDefault, kPreferAHardwareBuffer };
+  enum class OpenGlBufferStorage {
+    kDefault,
+    kPreferAHardwareBuffer,
+    // Pooled allocations require each GPU consumer to submit its commands
+    // while holding a view, and to release it on the same shared GL context.
+    kPooled,
+    kPreferAHardwareBufferWithPooledFallback,
+  };
   OpenGlBufferView GetOpenGlBufferWriteView(
       uint64_t source_location_hash =
           tensor_internal::FnvHash64(builtin_FILE(), builtin_LINE())) const {
     return GetOpenGlBufferWriteView(OpenGlBufferStorage::kDefault,
                                     source_location_hash);
   }
-  // Uses Android hardware storage when the GL driver can import it as an SSBO.
+  // Selects the backing storage when the tensor is first written as an SSBO.
   OpenGlBufferView GetOpenGlBufferWriteView(
       OpenGlBufferStorage storage,
       uint64_t source_location_hash =
@@ -568,7 +540,9 @@ class Tensor {
         : buffer_(buffer), release_callback_(std::move(release_callback)) {}
     CpuBufferHandle(const CpuBufferHandle&) = delete;
     CpuBufferHandle& operator=(const CpuBufferHandle&) = delete;
-    CpuBufferHandle(CpuBufferHandle&&) = delete;
+    CpuBufferHandle(CpuBufferHandle&& other)
+        : buffer_(std::exchange(other.buffer_, nullptr)),
+          release_callback_(std::exchange(other.release_callback_, nullptr)) {}
     CpuBufferHandle& operator=(CpuBufferHandle&&) = delete;
 
     ~CpuBufferHandle() {
@@ -598,6 +572,7 @@ class Tensor {
   // Returns a CPU buffer handle of the tensor. view_mutex_ must be held during
   // the function call and the lifetime of the returned handle.
   CpuBufferHandle<const void> AcquireCpuBufferHandle() const;
+  absl::StatusOr<CpuBufferHandle<const void>> TryAcquireCpuBufferHandle() const;
 
   ElementType element_type_;
   Shape shape_;
@@ -628,7 +603,7 @@ class Tensor {
   // True when cpu_buffer_ was drawn from cpu_buffer_pool_ and must be returned
   // there (not free()d) in FreeCpuBuffer().
   mutable bool cpu_buffer_from_pool_ = false;
-  absl::Status AllocateCpuBuffer() const;
+  absl::Status AllocateCpuBuffer(bool allow_ahwb = true) const;
   void FreeCpuBuffer() const;
   // Forward declaration of the MtlResources provides compile-time verification
   // of ODR if this header includes any actual code that uses MtlResources.
@@ -679,7 +654,7 @@ class Tensor {
   bool InsertAhwbToSsboFence() const;
   void MoveAhwbStuff(Tensor* src);
   absl::Status ReleaseAhwbStuff();
-  void* MapAhwbToCpuRead() const;
+  absl::StatusOr<void*> MapAhwbToCpuRead() const;
   void* MapAhwbToCpuWrite() const;
   void MoveCpuOrSsboToAhwb() const;
   // Sets current tracking key to the given source_location_hash, and sets
@@ -706,8 +681,12 @@ class Tensor {
 
 #if MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
   mutable GLuint opengl_buffer_ = GL_INVALID_INDEX;
-  void AllocateOpenGlBuffer() const;
+  void AllocateOpenGlBuffer(bool allow_pool = false) const;
+  void RecycleOpenGlBuffer(
+      std::shared_ptr<tensor_internal::PooledOpenGlBuffer> buffer) const;
   mutable std::shared_ptr<GlSyncPoint> gl_write_read_sync_;
+  mutable std::shared_ptr<tensor_internal::PooledOpenGlBuffer>
+      pooled_opengl_buffer_;
 #endif  // MEDIAPIPE_OPENGL_ES_VERSION >= MEDIAPIPE_OPENGL_ES_31
 
   bool NeedsHalfFloatRenderTarget() const;

@@ -16,6 +16,7 @@
 #define MEDIAPIPE_CALCULATORS_UTIL_TILE_FRAME_ACCUMULATOR_H_
 
 #include <cstdint>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <utility>
@@ -43,7 +44,12 @@ class TileFrameAccumulator {
   std::optional<std::vector<DetT>> AddBatch(int64_t source_frame_timestamp,
                                             int total_batches,
                                             std::vector<DetT> batch_dets) {
-    FrameAcc& acc = pending_[source_frame_timestamp];
+    if (total_batches <= 1 &&
+        pending_.find(source_frame_timestamp) == pending_.end()) {
+      return batch_dets;
+    }
+    const auto it = pending_.try_emplace(source_frame_timestamp).first;
+    FrameAcc& acc = it->second;
     acc.received.insert(acc.received.end(),
                         std::make_move_iterator(batch_dets.begin()),
                         std::make_move_iterator(batch_dets.end()));
@@ -51,7 +57,7 @@ class TileFrameAccumulator {
     acc.total_batches = total_batches;
     if (acc.batches_seen >= acc.total_batches) {
       std::vector<DetT> merged = std::move(acc.received);
-      pending_.erase(source_frame_timestamp);
+      pending_.erase(it);
       return merged;
     }
     return std::nullopt;

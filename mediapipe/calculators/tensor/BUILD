@@ -903,6 +903,7 @@ cc_library(
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:cord",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/types:span",
@@ -2669,9 +2670,18 @@ cc_library(
         "//mediapipe/framework/formats:tensor",
         "//mediapipe/framework/port:android_trace_section",
         "//mediapipe/framework/port:ret_check",
-        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/status",
-    ],
+    ] + select({
+        "//mediapipe:android": [
+            "//mediapipe/gpu:gl_base",
+            "//mediapipe/gpu:gl_context",
+            "//mediapipe/gpu:gl_context_options_cc_proto",
+            "//mediapipe/gpu:gpu_service",
+            "//mediapipe/gpu:shader_util",
+            "@com_google_absl//absl/log:absl_log",
+        ],
+        "//conditions:default": [],
+    }),
     alwayslink = 1,
 )
 
@@ -2791,7 +2801,10 @@ cc_library(
             "//mediapipe/framework/port:status",
             "//mediapipe/gpu:MPPMetalHelper",
             "//mediapipe/gpu:gpu_buffer",
+            "//mediapipe/gpu:gpu_buffer_storage_image_frame",
             "//mediapipe/gpu:gpu_service",
+            "//mediapipe/objc:CFHolder",
+            "//mediapipe/objc:util",
         ],
         "//mediapipe:emscripten": [
             "//mediapipe/gpu:gpu_buffer",
@@ -3026,6 +3039,7 @@ cc_test(
             "//mediapipe/framework/port:status_matchers",
             "//mediapipe/gpu:gpu_buffer",
             "//mediapipe/gpu:gpu_shared_data_internal",
+            "//mediapipe/objc:util",
             "//mediapipe/util:image_test_utils",
             "@com_google_absl//absl/status",
         ],

@@ -640,6 +640,9 @@ cc_library(
             "-fobjc-arc",  # enable reference-counting
         ],
         "//conditions:default": [],
+    }) + select({
+        "//mediapipe/framework:android_no_jni": ["-DMEDIAPIPE_DISABLE_SSBO_POOL_TRACING"],
+        "//conditions:default": [],
     }),
     linkopts = select({
         "//mediapipe:apple": [
@@ -704,6 +707,9 @@ cc_library(
             "//mediapipe/gpu:gl_context",
             "//mediapipe/gpu:gpu_buffer_format",
         ],
+    }) + select({
+        "//mediapipe/framework:android_no_jni": [],
+        "//conditions:default": ["//mediapipe/framework/port:android_trace_section"],
     }),
 )
 

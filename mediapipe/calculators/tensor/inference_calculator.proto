@@ -475,6 +475,10 @@ message InferenceCalculatorOptions {
           optional bool enable_residency_set = 2;
         }
         optional Metal metal = 31;
+
+        // Android OPENGL only. Downstream GPU consumers must keep their GL
+        // buffer views through submission and release them in the same context.
+        optional bool enable_gl_buffer_pool = 471231 [default = false];
       }
       optional Gpu gpu = 9;
 

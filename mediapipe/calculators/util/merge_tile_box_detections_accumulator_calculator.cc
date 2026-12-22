@@ -44,10 +44,12 @@ class MergeTileBoxDetectionsAccumulatorCalculator : public Node {
   static constexpr Input<std::vector<std::vector<Detection>>> kInDets{
       "DETECTIONS"};
   static constexpr Input<TensorBatchInfo> kInInfo{"BATCH_INFO"};
+  static constexpr Input<bool>::Optional kDropped{"DROPPED"};
   static constexpr Output<std::vector<Detection>> kOut{"DETECTIONS"};
   static constexpr Output<std::vector<TilePixelRoi>>::Optional kOutRois{
       "OBSERVED_ROIS"};
-  MEDIAPIPE_NODE_CONTRACT(kInDets, kInInfo, kOut, kOutRois,
+  static constexpr Output<bool>::Optional kRefresh{"REFRESH"};
+  MEDIAPIPE_NODE_CONTRACT(kInDets, kInInfo, kDropped, kOut, kOutRois, kRefresh,
                           ::mediapipe::api2::TimestampChange::Arbitrary());
 
   absl::Status Process(CalculatorContext* cc) override {
@@ -60,6 +62,13 @@ class MergeTileBoxDetectionsAccumulatorCalculator : public Node {
     const std::vector<std::vector<Detection>> empty_batch;
     const auto& batch = kInDets(cc).IsEmpty() ? empty_batch : *kInDets(cc);
     const TensorBatchInfo& info = *kInInfo(cc);
+    const bool dropped = kDropped(cc).IsConnected() &&
+                         !kDropped(cc).IsEmpty() && *kDropped(cc);
+    RET_CHECK(!dropped || kInDets(cc).IsEmpty())
+        << "A dropped batch cannot also contain detections";
+    RET_CHECK(!kDropped(cc).IsConnected() || info.total_batches == 0 ||
+              dropped || !kInDets(cc).IsEmpty())
+        << "Missing inference output and drop signal for the tile batch";
     RET_CHECK(info.geometry != nullptr || info.valid_count == 0);
     const auto& geom = info.geometry;
     if (info.valid_count > 0) {
@@ -92,7 +101,7 @@ class MergeTileBoxDetectionsAccumulatorCalculator : public Node {
     }
 
     std::vector<TilePixelRoi> observed_rois;
-    if (info.valid_count > 0) {
+    if (!dropped && info.valid_count > 0) {
       observed_rois.assign(geom->effective_pixel_rois.begin(),
                            geom->effective_pixel_rois.begin() +
                                info.valid_count);
@@ -106,10 +115,13 @@ class MergeTileBoxDetectionsAccumulatorCalculator : public Node {
     RET_CHECK_EQ(merged.has_value(), merged_rois.has_value())
         << "Detection and observed-ROI accumulators completed out of lockstep";
     if (merged.has_value()) {
+      const ::mediapipe::Timestamp timestamp(info.source_frame_timestamp);
       kOut(cc).Send(mediapipe::api2::MakePacket<std::vector<Detection>>(
-                        std::move(*merged))
-                        .At(::mediapipe::Timestamp(
-                            info.source_frame_timestamp)));
+                        std::move(*merged)).At(timestamp));
+      if (kRefresh(cc).IsConnected()) {
+        kRefresh(cc).Send(mediapipe::api2::MakePacket<bool>(!merged_rois->empty())
+                              .At(timestamp));
+      }
       std::set<std::tuple<int, int, int, int>> seen;
       std::vector<TilePixelRoi> deduplicated;
       deduplicated.reserve(merged_rois->size());
@@ -121,8 +133,7 @@ class MergeTileBoxDetectionsAccumulatorCalculator : public Node {
       if (kOutRois(cc).IsConnected()) {
         kOutRois(cc).Send(
             mediapipe::api2::MakePacket<std::vector<TilePixelRoi>>(
-                std::move(deduplicated))
-                .At(::mediapipe::Timestamp(info.source_frame_timestamp)));
+                std::move(deduplicated)).At(timestamp));
       }
     }
     return absl::OkStatus();

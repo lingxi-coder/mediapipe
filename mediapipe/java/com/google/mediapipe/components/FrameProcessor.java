@@ -31,6 +31,7 @@ import com.google.mediapipe.framework.GraphService;
 import com.google.mediapipe.framework.MediaPipeException;
 import com.google.mediapipe.framework.Packet;
 import com.google.mediapipe.framework.PacketCallback;
+import com.google.mediapipe.framework.PacketCreator;
 import com.google.mediapipe.framework.PacketGetter;
 import com.google.mediapipe.framework.SurfaceOutput;
 import com.google.mediapipe.framework.TextureFrame;
@@ -78,6 +79,7 @@ public class FrameProcessor implements TextureFrameProcessor, AudioDataProcessor
   private double audioSampleRate;
   // Use new Image container(true), or existing GpuBuffer(false). Configure via setUseImage(bool);
   private boolean useImage = false;
+  private PacketCreator.SyncMode inputGpuBufferSyncMode = PacketCreator.SyncMode.NO_SYNC;
 
   /**
    * Constructor for video input/output.
@@ -141,6 +143,11 @@ public class FrameProcessor implements TextureFrameProcessor, AudioDataProcessor
    */
   public void setUseImage(boolean use) {
     useImage = use;
+  }
+
+  /** Sets GPU buffer synchronization for frames delivered on their producer's GL context. */
+  public void setInputGpuBufferSyncMode(PacketCreator.SyncMode syncMode) {
+    inputGpuBufferSyncMode = syncMode;
   }
 
   /**
@@ -483,7 +490,7 @@ public class FrameProcessor implements TextureFrameProcessor, AudioDataProcessor
       if (useImage) {
         imagePacket = packetCreator.createImage(frame);
       } else {
-        imagePacket = packetCreator.createGpuBuffer(frame);
+        imagePacket = packetCreator.createGpuBuffer(frame, inputGpuBufferSyncMode);
       }
       // imagePacket takes ownership of frame and will release it.
       frame = null;

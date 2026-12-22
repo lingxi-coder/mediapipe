@@ -13,7 +13,7 @@
 // limitations under the License.
 
 #include <cmath>
-#include <memory>
+#include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -41,7 +41,7 @@ class TileSpecToTilePlanCalculator : public Node {
   absl::Status Open(CalculatorContext* cc) override {
     options_ = cc->Options<mediapipe::TileSpecToTilePlanCalculatorOptions>();
     RET_CHECK_GE(options_.max_cached_tile_plans(), 0);
-    plan_cache_ = BoundedLruCache<TilePlan>(
+    plan_cache_ = BoundedLruCache<Packet<TilePlan>>(
         static_cast<size_t>(options_.max_cached_tile_plans()));
     return absl::OkStatus();
   }
@@ -50,7 +50,7 @@ class TileSpecToTilePlanCalculator : public Node {
     const auto& tiles = *kInTiles(cc);
 
     // Cache key: max_tiles_per_frame + the full tile-rect list. The TilePlan is
-    // a pure function of these, so a hit returns exactly what we would compute.
+    // a pure function of these, so a hit can reuse the immutable packet data.
     StableCacheKey key;
     if (plan_cache_.enabled()) {
       StableKeyBuilder kb;
@@ -61,9 +61,9 @@ class TileSpecToTilePlanCalculator : public Node {
         kb.AddFloat(r.width()).AddFloat(r.height());
         kb.AddBool(r.has_rotation()).AddFloat(r.rotation());
       }
-      key = kb.Build();
-      if (const TilePlan* hit = plan_cache_.Get(key)) {
-        kOutPlan(cc).Send(std::make_unique<TilePlan>(*hit));
+      key = std::move(kb).Build();
+      if (const auto* hit = plan_cache_.Get(key)) {
+        kOutPlan(cc).Send(hit->At(cc->InputTimestamp()));
         MaybeEmitStats(cc);
         return absl::OkStatus();
       }
@@ -98,10 +98,11 @@ class TileSpecToTilePlanCalculator : public Node {
       plan.tiles.push_back(g);
     }
 
+    auto packet = api2::MakePacket<TilePlan>(std::move(plan));
     if (plan_cache_.enabled()) {
-      plan_cache_.Put(key, plan);  // store a copy; key already built above
+      plan_cache_.Put(key, packet);
     }
-    kOutPlan(cc).Send(std::make_unique<TilePlan>(std::move(plan)));
+    kOutPlan(cc).Send(std::move(packet).At(cc->InputTimestamp()));
     MaybeEmitStats(cc);
     return absl::OkStatus();
   }
@@ -116,7 +117,7 @@ class TileSpecToTilePlanCalculator : public Node {
   }
 
   mediapipe::TileSpecToTilePlanCalculatorOptions options_;
-  BoundedLruCache<TilePlan> plan_cache_{0};
+  BoundedLruCache<Packet<TilePlan>> plan_cache_{0};
 };
 
 MEDIAPIPE_REGISTER_NODE(TileSpecToTilePlanCalculator);

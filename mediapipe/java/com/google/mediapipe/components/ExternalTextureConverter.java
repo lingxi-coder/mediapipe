@@ -20,6 +20,8 @@ import android.graphics.SurfaceTexture;
 import android.opengl.GLES11Ext;
 import android.opengl.GLES20;
 import android.os.Build;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.os.Trace;
 import android.util.Log;
 import com.google.mediapipe.framework.AppTextureFrame;
@@ -32,6 +34,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Queue;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.annotation.Nullable;
 import javax.microedition.khronos.egl.EGLContext;
 
@@ -181,6 +184,11 @@ public class ExternalTextureConverter implements TextureFrameProducer {
    */
   public void setUseExternalTexture(boolean enabled) {
     thread.getHandler().post(() -> thread.setUseExternalTexture(enabled));
+  }
+
+  /** Controls the 2D output wait. Disable it only for consumers that import a producer fence. */
+  public void setDoExplicitCpuSync(boolean enabled) {
+    thread.getHandler().post(() -> thread.setDoExplicitCpuSync(enabled));
   }
 
   /** Returns whether the converter's GL context can pass its owned external texture. */
@@ -335,6 +343,8 @@ public class ExternalTextureConverter implements TextureFrameProducer {
   protected static class RenderThread extends GlThread
       implements SurfaceTexture.OnFrameAvailableListener {
     private static final long NANOS_PER_MICRO = 1000; // Nanoseconds in one microsecond.
+    private static final String CAMERA_CALLBACK_QUEUE = "DG camera callback queue";
+    private static final AtomicInteger CAMERA_CALLBACK_COOKIE = new AtomicInteger();
     // SurfaceTexture that selected as render input
     private volatile SurfaceTexture surfaceTexture = null;
     // SurfaceTexture that created internally with current EGLContext
@@ -350,9 +360,11 @@ public class ExternalTextureConverter implements TextureFrameProducer {
     private boolean released = false;
     private boolean supportsExternalTexture;
     private boolean useExternalTexture;
+    private boolean managedTextureParametersSet;
     private boolean externalFramePending;
     private ExternalFrame externalFrame;
     private long lastExternalTimestamp = Long.MIN_VALUE;
+    private long lastPoolLimitLogMs = -5_000;
 
     private ExternalTextureRenderer renderer = null;
     private boolean shouldAdjustTimestamps = true;
@@ -450,18 +462,23 @@ public class ExternalTextureConverter implements TextureFrameProducer {
       renderer.setFlipY(flip);
     }
 
+    void setDoExplicitCpuSync(boolean enabled) {
+      renderer.setDoExplicitCpuSync(enabled);
+    }
+
     public void setRotation(int rotation) {
       renderer.setRotation(rotation);
     }
 
     public void setSurfaceTexture(SurfaceTexture texture, int width, int height) {
       hasReceivedFirstFrame = false;
+      managedTextureParametersSet = false;
       if (surfaceTexture != null) {
         surfaceTexture.setOnFrameAvailableListener(null);
       }
       surfaceTexture = texture;
       if (surfaceTexture != null) {
-        surfaceTexture.setOnFrameAvailableListener(this);
+        surfaceTexture.setOnFrameAvailableListener(this, handler);
       }
       setDestinationSize(width, height);
     }
@@ -508,7 +525,22 @@ public class ExternalTextureConverter implements TextureFrameProducer {
 
     @Override
     public void onFrameAvailable(SurfaceTexture surfaceTexture) {
-      handler.post(() -> renderNext(surfaceTexture));
+      if (Looper.myLooper() == handler.getLooper()) {
+        renderNext(surfaceTexture);
+        return;
+      }
+      if (Build.VERSION.SDK_INT >= 29 && Trace.isEnabled()) {
+        int cookie = CAMERA_CALLBACK_COOKIE.incrementAndGet();
+        Trace.beginAsyncSection(CAMERA_CALLBACK_QUEUE, cookie);
+        if (!handler.post(() -> {
+          Trace.endAsyncSection(CAMERA_CALLBACK_QUEUE, cookie);
+          renderNext(surfaceTexture);
+        })) {
+          Trace.endAsyncSection(CAMERA_CALLBACK_QUEUE, cookie);
+        }
+      } else {
+        handler.post(() -> renderNext(surfaceTexture));
+      }
     }
 
     @Override
@@ -542,7 +574,10 @@ public class ExternalTextureConverter implements TextureFrameProducer {
         }
       }
 
-      internalSurfaceTexture.release();
+      if (internalSurfaceTexture != null) {
+        internalSurfaceTexture.release();
+        internalSurfaceTexture = null;
+      }
       if (textures != null) {
         GLES20.glDeleteTextures(1, textures, 0);
       }
@@ -723,8 +758,11 @@ public class ExternalTextureConverter implements TextureFrameProducer {
         // Don't create new frame if bufferPoolMaxSize is set (i.e. > 0) and reached.
         if (outputFrame == null && bufferPoolMaxSize > 0
                 && framesInUse >= max(bufferPoolMaxSize, bufferPoolSize)) {
-          Log.d(TAG, "Enforcing buffer pool max Size. FramesInUse: "
-                  + framesInUse + " >= " + bufferPoolMaxSize);
+          long now = SystemClock.uptimeMillis();
+          if (now - lastPoolLimitLogMs >= 5_000) {
+            lastPoolLimitLogMs = now;
+            Log.d(TAG, "Texture frame pool is full (" + framesInUse + ")");
+          }
           return null;
         }
         framesInUse++;
@@ -773,7 +811,9 @@ public class ExternalTextureConverter implements TextureFrameProducer {
       bindFramebuffer(outputFrame.getTextureName(), destinationWidth, destinationHeight);
       Trace.beginSection("DG camera copy");
       try {
-        renderer.render(surfaceTexture);
+        boolean ownedTexture = surfaceTexture == internalSurfaceTexture;
+        renderer.render(surfaceTexture, !ownedTexture || !managedTextureParametersSet);
+        managedTextureParametersSet = ownedTexture;
       } finally {
         Trace.endSection();
       }

@@ -158,6 +158,12 @@ TEST(TileSpecToTilePlanCalculatorTest, CacheStatsReportsTilePlanHits) {
 
   MP_ASSERT_OK(runner.Run());
 
+  const auto& plans = runner.Outputs().Tag("TILE_PLAN").packets;
+  ASSERT_EQ(plans.size(), 2);
+  EXPECT_EQ(plans[0].Timestamp(), Timestamp(0));
+  EXPECT_EQ(plans[1].Timestamp(), Timestamp(1));
+  EXPECT_EQ(&plans[0].Get<TilePlan>(), &plans[1].Get<TilePlan>());
+
   const auto& stats_packets = runner.Outputs().Tag("CACHE_STATS").packets;
   ASSERT_EQ(stats_packets.size(), 2);
 
