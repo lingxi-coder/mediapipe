@@ -14,8 +14,13 @@
 
 #include "mediapipe/util/android/asset_manager_util.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <fstream>
+#include <limits>
+#include <memory>
 #include <string>
+#include <utility>
 
 #include "absl/log/absl_check.h"        // from @com_google_absl
 #include "absl/log/absl_log.h"          // from @com_google_absl
@@ -145,16 +150,27 @@ bool AssetManager::ReadFile(absl::string_view filename, std::string* output) {
     return false;
   }
 
-  AAsset* asset = AAssetManager_open(
-      asset_manager_, std::string(filename).c_str(), AASSET_MODE_RANDOM);
-  if (asset == nullptr) {
+  std::unique_ptr<AAsset, decltype(&AAsset_close)> asset(
+      AAssetManager_open(asset_manager_, std::string(filename).c_str(),
+                         AASSET_MODE_STREAMING),
+      &AAsset_close);
+  if (!asset) return false;
+  const auto size = AAsset_getLength64(asset.get());
+  if (size < 0 || static_cast<uint64_t>(size) > output->max_size()) {
     return false;
-  } else {
-    size_t size = AAsset_getLength(asset);
-    output->resize(size);
-    memcpy(static_cast<void*>(&output->at(0)), AAsset_getBuffer(asset), size);
-    AAsset_close(asset);
   }
+  // Read compressed assets directly into their final storage so the asset
+  // manager doesn't materialize a second full-sized decompressed buffer.
+  std::string data(static_cast<size_t>(size), '\0');
+  for (size_t offset = 0; offset < data.size();) {
+    const size_t remaining = std::min(
+        data.size() - offset,
+        static_cast<size_t>(std::numeric_limits<int>::max()));
+    const int count = AAsset_read(asset.get(), data.data() + offset, remaining);
+    if (count <= 0) return false;
+    offset += count;
+  }
+  *output = std::move(data);
   return true;
 }
 

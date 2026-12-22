@@ -340,17 +340,17 @@ void GraphProfiler::LogEvent(const TraceEvent& event) {
 }
 
 void GraphProfiler::AddPacketInfo(const TraceEvent& packet_info) {
+  if (!is_profiling_.load(std::memory_order_relaxed)) return;
   absl::ReaderMutexLock lock(profiler_mutex_);
   if (!is_profiling_) {
     return;
   }
 
-  Timestamp packet_timestamp = packet_info.input_ts;
-  std::string stream_name = *packet_info.stream_id;
-
   if (!profiler_config_.enable_stream_latency()) {
     return;
   }
+  Timestamp packet_timestamp = packet_info.input_ts;
+  const std::string& stream_name = *packet_info.stream_id;
   if (!packet_timestamp.IsRangeValue()) {
     ABSL_LOG(WARNING) << absl::Substitute(
         "Skipped adding packet info because the timestamp $0 for stream "

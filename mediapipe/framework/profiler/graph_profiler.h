@@ -181,9 +181,12 @@ class GraphProfiler : public std::enable_shared_from_this<ProfilingContext> {
                           GraphProfiler* profiler)
         : calculator_method_(event_type),
           calculator_context_(*calculator_context),
-          profiler_(profiler) {
+          profiler_(profiler),
+          profiling_(profiler->is_profiling_.load(std::memory_order_relaxed)),
+          tracing_(profiler->is_tracing_.load(std::memory_order_relaxed)) {
+      if (!profiling_ && !tracing_) return;
       start_time_usec_ = profiler_->TimeNowUsec();
-      if (profiler_->is_tracing_) {
+      if (tracing_) {
         absl::Time time_now = absl::FromUnixMicros(start_time_usec_);
         profiler_->packet_tracer_->LogInputEvents(
             calculator_method_, &calculator_context_, time_now);
@@ -191,12 +194,9 @@ class GraphProfiler : public std::enable_shared_from_this<ProfilingContext> {
     }
 
     inline ~Scope() {
-      int64_t end_time_usec;
-      if (profiler_->is_profiling_ || profiler_->is_tracing_) {
-        end_time_usec = profiler_->TimeNowUsec();
-      }
-      if (profiler_->is_profiling_) {
-        int64_t end_time_usec = profiler_->TimeNowUsec();
+      if (!profiling_ && !tracing_) return;
+      const int64_t end_time_usec = profiler_->TimeNowUsec();
+      if (profiling_) {
         switch (calculator_method_) {
           case GraphTrace::OPEN:
             profiler_->SetOpenRuntime(calculator_context_, start_time_usec_,
@@ -216,7 +216,7 @@ class GraphProfiler : public std::enable_shared_from_this<ProfilingContext> {
             break;
         }
       }
-      if (profiler_->is_tracing_) {
+      if (tracing_) {
         absl::Time time_now = absl::FromUnixMicros(end_time_usec);
         profiler_->packet_tracer_->LogOutputEvents(
             calculator_method_, &calculator_context_, time_now);
@@ -227,7 +227,9 @@ class GraphProfiler : public std::enable_shared_from_this<ProfilingContext> {
     const GraphTrace::EventType calculator_method_;
     const CalculatorContext& calculator_context_;
     GraphProfiler* profiler_;
-    int64_t start_time_usec_;
+    const bool profiling_;
+    const bool tracing_;
+    int64_t start_time_usec_ = 0;
   };
 
   const ProfilerConfig& profiler_config() { return profiler_config_; }

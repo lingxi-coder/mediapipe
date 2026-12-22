@@ -29,10 +29,8 @@ namespace mediapipe {
 // A stable, collision-safe cache key. `bytes` is a type-tagged, length-delimited
 // encoding of all key fields; equality/lookup compares the FULL bytes (never a
 // truncated hash), so two different inputs cannot collide to the same entry.
-// `fingerprint` is a fast 64-bit digest kept for diagnostics only.
 struct StableCacheKey {
   std::string bytes;
-  uint64_t fingerprint = 0;
   bool operator==(const StableCacheKey& other) const {
     return bytes == other.bytes;
   }
@@ -69,24 +67,12 @@ class StableKeyBuilder {
     buf_.append(value.data(), value.size());
     return *this;
   }
-  StableCacheKey Build() const {
-    StableCacheKey key;
-    key.bytes = buf_;
-    key.fingerprint = Fnv1a(buf_);
-    return key;
-  }
+  StableCacheKey Build() && { return {std::move(buf_)}; }
+  StableCacheKey Build() const& { return {buf_}; }
 
  private:
   void AppendRaw(const void* p, size_t n) {
     buf_.append(reinterpret_cast<const char*>(p), n);
-  }
-  static uint64_t Fnv1a(const std::string& s) {
-    uint64_t h = 14695981039346656037ull;  // FNV-1a 64-bit offset basis
-    for (unsigned char c : s) {
-      h ^= c;
-      h *= 1099511628211ull;  // FNV-1a 64-bit prime
-    }
-    return h;
   }
   std::string buf_;
 };
@@ -94,7 +80,7 @@ class StableKeyBuilder {
 // Bounded LRU memo. capacity == 0 ⇒ disabled: Get always misses, Put is a no-op,
 // stats stay zero — so a caller behaves exactly as if there were no cache.
 // Calculator-local and single-threaded (one Process at a time); no locking.
-// The map is keyed on the full key bytes, so a fingerprint collision cannot
+// The map is keyed on the full key bytes, so a hash collision cannot
 // return the wrong value.
 template <typename Value>
 class BoundedLruCache {
