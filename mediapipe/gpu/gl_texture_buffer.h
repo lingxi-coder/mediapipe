@@ -19,6 +19,7 @@
 #define MEDIAPIPE_GPU_GL_TEXTURE_BUFFER_H_
 
 #include <cstddef>
+#include <array>
 #include <functional>
 #include <memory>
 

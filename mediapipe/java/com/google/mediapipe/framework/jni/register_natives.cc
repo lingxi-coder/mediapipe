@@ -108,6 +108,9 @@ void RegisterGraphNatives(JNIEnv* env) {
                      (void*)&GRAPH_METHOD(nativeLoadBinaryGraphBytes));
   AddJNINativeMethod(&graph_methods, graph, "nativeExpandSubgraphs", "([B)[B",
                      (void*)&GRAPH_METHOD(nativeExpandSubgraphs));
+  AddJNINativeMethod(&graph_methods, graph, "nativeCreateSurfaceOutput",
+                     "(JLjava/lang/String;)J",
+                     (void*)&GRAPH_METHOD(nativeCreateSurfaceOutput));
   std::string packet_callback_name = class_registry.GetClassName(
       mediapipe::android::ClassRegistry::kPacketCallbackClassName);
   std::string native_add_packet_callback_signature =

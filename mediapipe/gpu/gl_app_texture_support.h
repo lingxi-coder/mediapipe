@@ -15,6 +15,7 @@
 #ifndef MEDIAPIPE_GPU_GL_APP_TEXTURE_SUPPORT_H_
 #define MEDIAPIPE_GPU_GL_APP_TEXTURE_SUPPORT_H_
 
+#include <array>
 #include <memory>
 
 #include "absl/status/status.h"    // from @com_google_absl

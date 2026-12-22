@@ -15,6 +15,7 @@
 #ifndef MEDIAPIPE_GPU_GL_CALCULATOR_HELPER_H_
 #define MEDIAPIPE_GPU_GL_CALCULATOR_HELPER_H_
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <string>
