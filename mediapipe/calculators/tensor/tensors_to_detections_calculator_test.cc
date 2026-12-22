@@ -110,10 +110,9 @@ std::vector<TensorData> InModelNmsOutputs(float num_detections = 2.0f) {
   };
 }
 
-// Returns InModelNmsOutputs(num_detections) as CPU tensors.
-std::vector<Tensor> MakeInModelNmsCpuTensors(float num_detections = 2.0f) {
+std::vector<Tensor> MakeCpuTensors(const std::vector<TensorData>& data_list) {
   std::vector<Tensor> tensors;
-  for (const TensorData& data : InModelNmsOutputs(num_detections)) {
+  for (const TensorData& data : data_list) {
     ABSL_CHECK_EQ(data.values.size(), data.shape.num_elements());
     Tensor& tensor =
         tensors.emplace_back(Tensor::ElementType::kFloat32, data.shape);
@@ -121,6 +120,10 @@ std::vector<Tensor> MakeInModelNmsCpuTensors(float num_detections = 2.0f) {
     std::copy(data.values.begin(), data.values.end(), view.buffer<float>());
   }
   return tensors;
+}
+
+std::vector<Tensor> MakeInModelNmsCpuTensors(float num_detections = 2.0f) {
+  return MakeCpuTensors(InModelNmsOutputs(num_detections));
 }
 
 // Decodes `tensors` with `runner`, created for BuildInModelNmsGraph().
@@ -160,6 +163,40 @@ TEST(TensorsToDetectionsCalculatorTest, DecodesInModelNmsCpuTensors) {
 
   EXPECT_THAT(Decode(runner, MakeInModelNmsCpuTensors()),
               IsOkAndHolds(IsSingleClass1Detection()));
+}
+
+TEST(TensorsToDetectionsCalculatorTest, ClipsScoresAndPreservesFirstTiedClass) {
+  const auto build_graph = [](api3::GenericGraph& graph,
+                              api3::Stream<std::vector<Tensor>> tensors) {
+    auto& node = graph.AddNode<TensorsToDetectionsNode>();
+    node.tensors.Set(tensors);
+    auto& options = *node.options.Mutable();
+    options.set_num_classes(3);
+    options.set_num_boxes(3);
+    options.set_num_coords(4);
+    options.set_x_scale(1);
+    options.set_y_scale(1);
+    options.set_w_scale(1);
+    options.set_h_scale(1);
+    options.set_apply_exponential_on_box_size(true);
+    options.set_min_score_thresh(.6f);
+    options.set_sigmoid_score(true);
+    options.set_score_clipping_thresh(20.f);
+    return node.detections.Get();
+  };
+  MP_ASSERT_OK_AND_ASSIGN(auto runner, api3::Runner::For(build_graph).Create());
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  MP_ASSERT_OK_AND_ASSIGN(auto detections, Decode(runner, MakeCpuTensors({
+      {.shape = {1, 3, 4}, .values = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+      {.shape = {1, 3, 3}, .values = {20, 100, 19, -1, -2, -3, nan, 1, 0}},
+      {.shape = {3, 4}, .values = {.5f, .5f, .4f, .4f, .5f, .5f, .4f, .4f,
+                                  .5f, .5f, .4f, .4f}},
+  })));
+  ASSERT_EQ(detections.size(), 2);
+  EXPECT_EQ(detections[0].label_id(0), 0);
+  EXPECT_FLOAT_EQ(detections[0].score(0), 1.0f);
+  EXPECT_EQ(detections[1].label_id(0), 1);
+  EXPECT_NEAR(detections[1].score(0), .731059f, 1e-6f);
 }
 
 // The parameter is an invalid value of the number-of-detections tensor.

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <deque>
 #include <iterator>
 #include <memory>
 #include <string>
@@ -107,13 +108,10 @@ float OverlapSimilarity(
 
 // Computes an overlap similarity between two locations by first extracting the
 // relative box (dimension normalized by frame width/height) from the location.
-float OverlapSimilarity(
-    const int frame_width, const int frame_height,
-    const NonMaxSuppressionCalculatorOptions::OverlapType overlap_type,
-    const Location& location1, const Location& location2) {
-  const auto rect1 = location1.ConvertToRelativeBBox(frame_width, frame_height);
-  const auto rect2 = location2.ConvertToRelativeBBox(frame_width, frame_height);
-  return OverlapSimilarity(overlap_type, rect1, rect2);
+Rectangle_f RelativeRect(const Detection& detection, const ImageFrame* frame) {
+  const Location location(detection.location_data());
+  return frame ? location.ConvertToRelativeBBox(frame->Width(), frame->Height())
+               : location.GetRelativeBBox();
 }
 
 // Computes an overlap similarity between two locations by first extracting the
@@ -132,12 +130,12 @@ float OverlapSimilarity(
 // pruning detections) to an indexed vector for sorting. The first value is
 // the index of the detection in the original vector from which the score
 // stems, while the second is the actual score.
-IndexedScores GetIndexedScores(const Detections& detections) {
+template <class DetectionAt>
+IndexedScores GetIndexedScores(int count, DetectionAt detection_at) {
   IndexedScores indexed_scores;
-  indexed_scores.reserve(detections.size());
-  for (int index = 0; index < detections.size(); ++index) {
-    indexed_scores.push_back(
-        std::make_pair(index, detections.at(index).score(0)));
+  indexed_scores.reserve(count);
+  for (int index = 0; index < count; ++index) {
+    indexed_scores.emplace_back(index, detection_at(index).score(0));
   }
   std::sort(indexed_scores.begin(), indexed_scores.end(), SortBySecond);
   return indexed_scores;
@@ -206,7 +204,7 @@ class NonMaxSuppressionCalculator : public CalculatorBase {
   absl::Status Process(CalculatorContext* cc) override {
     AndroidTraceSection trace("DG detection NMS");
     Detections input_detections;
-    absl::flat_hash_map<int, Detections> category_index_to_detections;
+    absl::flat_hash_map<int, std::vector<const Detection*>> category_index_to_detections;
     bool has_detections = false;
     for (int i = 0; i < options_.num_detection_streams(); ++i) {
       const auto& detections_packet = cc->Inputs().Index(i).Value();
@@ -219,7 +217,7 @@ class NonMaxSuppressionCalculator : public CalculatorBase {
       if (options_.multiclass_nms()) {
         for (const auto& detection : detections) {
           for (int label : detection.label_id()) {
-            category_index_to_detections[label].push_back(detection);
+            category_index_to_detections[label].push_back(&detection);
           }
         }
       } else {
@@ -237,29 +235,49 @@ class NonMaxSuppressionCalculator : public CalculatorBase {
     }
     auto retained_detections = std::make_unique<Detections>();
     if (options_.multiclass_nms()) {
-      // For each category, do non-maximum suppression separately.
-      Detections detections_nms;
-      for (auto& [index, detections] : category_index_to_detections) {
-        Detections retained_per_category;
-        DoNonMaxSuppression(detections, cc, &retained_per_category);
-        detections_nms.insert(
-            detections_nms.end(),
-            std::make_move_iterator(retained_per_category.begin()),
-            std::make_move_iterator(retained_per_category.end()));
+      std::deque<Detection> owned_detections;
+      std::vector<const Detection*> survivors;
+      for (const auto& [index, detections] : category_index_to_detections) {
+        if (options_.algorithm() == NonMaxSuppressionCalculatorOptions::WEIGHTED) {
+          Detections owned_category;
+          owned_category.reserve(detections.size());
+          for (const Detection* detection : detections) owned_category.push_back(*detection);
+          Detections weighted;
+          DoNonMaxSuppression(owned_category, cc, &weighted);
+          for (auto& detection : weighted) {
+            survivors.push_back(&owned_detections.emplace_back(std::move(detection)));
+          }
+          continue;
+        }
+
+        std::vector<const Detection*> pruned;
+        pruned.reserve(detections.size());
+        for (const Detection* detection : detections) {
+          if (detection->score_size() == 1 && detection->label_id_size() == 1 &&
+              detection->label_size() <= 1) {
+            pruned.push_back(detection);
+          } else {
+            Detection copy = *detection;
+            if (RetainMaxScoringLabelOnly(&copy)) {
+              pruned.push_back(&owned_detections.emplace_back(std::move(copy)));
+            }
+          }
+        }
+        const auto detection_at = [&](int i) -> const Detection& { return *pruned[i]; };
+        const auto scores = GetIndexedScores(pruned.size(), detection_at);
+        NonMaxSuppression(scores, MaxDetections(scores), cc, detection_at,
+                          [&](int i) { survivors.push_back(pruned[i]); });
       }
 
       // Descending sort and shrink the collected detections according to max
       // num detections.
-      IndexedScores indexed_scores = GetIndexedScores(detections_nms);
-      int max_num_detections = static_cast<int>(indexed_scores.size());
-      if (options_.max_num_detections() > -1) {
-        max_num_detections =
-            std::min(max_num_detections, options_.max_num_detections());
-      }
+      const auto indexed_scores = GetIndexedScores(
+          survivors.size(), [&](int i) -> const Detection& { return *survivors[i]; });
+      const int max_num_detections =
+          std::min(static_cast<int>(indexed_scores.size()), MaxDetections(indexed_scores));
       retained_detections->reserve(max_num_detections);
       for (int i = 0; i < max_num_detections; i++) {
-        retained_detections->push_back(
-            std::move(detections_nms.at(indexed_scores.at(i).first)));
+        retained_detections->push_back(*survivors[indexed_scores[i].first]);
       }
     } else {
       DoNonMaxSuppression(input_detections, cc, retained_detections.get());
@@ -270,6 +288,12 @@ class NonMaxSuppressionCalculator : public CalculatorBase {
   }
 
  private:
+  int MaxDetections(const IndexedScores& indexed_scores) const {
+    return options_.max_num_detections() >= 0
+               ? options_.max_num_detections()
+               : static_cast<int>(indexed_scores.size());
+  }
+
   void DoNonMaxSuppression(Detections& input_detections, CalculatorContext* cc,
                            Detections* output_detections) {
     // Remove all but the maximum scoring label from each input detection. This
@@ -282,11 +306,9 @@ class NonMaxSuppressionCalculator : public CalculatorBase {
         pruned_detections.push_back(std::move(detection));
       }
     }
-    IndexedScores indexed_scores = GetIndexedScores(pruned_detections);
-    const int max_num_detections =
-        (options_.max_num_detections() > -1)
-            ? options_.max_num_detections()
-            : static_cast<int>(indexed_scores.size());
+    const auto detection_at = [&](int i) -> const Detection& { return pruned_detections[i]; };
+    const auto indexed_scores = GetIndexedScores(pruned_detections.size(), detection_at);
+    const int max_num_detections = MaxDetections(indexed_scores);
     // A set of detections and locations, wrapping the location data from each
     // detection, which are retained after the non-maximum suppression.
     output_detections->reserve(max_num_detections);
@@ -295,49 +317,47 @@ class NonMaxSuppressionCalculator : public CalculatorBase {
       WeightedNonMaxSuppression(indexed_scores, pruned_detections,
                                 max_num_detections, cc, output_detections);
     } else {
-      NonMaxSuppression(indexed_scores, pruned_detections, max_num_detections,
-                        cc, output_detections);
+      NonMaxSuppression(indexed_scores, max_num_detections, cc, detection_at,
+                        [&](int i) { output_detections->push_back(
+                            std::move(pruned_detections[i])); });
     }
   }
 
+  template <class DetectionAt, class Retain>
   void NonMaxSuppression(const IndexedScores& indexed_scores,
-                         const Detections& detections, int max_num_detections,
-                         CalculatorContext* cc, Detections* output_detections) {
-    std::vector<Location> retained_locations;
-    retained_locations.reserve(max_num_detections);
+                         int max_num_detections, CalculatorContext* cc,
+                         DetectionAt detection_at, Retain retain) {
+    if (indexed_scores.empty()) return;
+    const auto* frame = cc->Inputs().HasTag(kImageTag)
+                            ? &cc->Inputs().Tag(kImageTag).Get<ImageFrame>()
+                            : nullptr;
+    std::vector<Rectangle_f> retained_boxes;
+    retained_boxes.reserve(
+        std::min(max_num_detections, static_cast<int>(indexed_scores.size())));
     // We traverse the detections by decreasing score.
-    for (const auto& indexed_score : indexed_scores) {
-      const auto& detection = detections[indexed_score.first];
+    for (const auto& [index, score] : indexed_scores) {
       if (options_.min_score_threshold() > 0 &&
-          detection.score(0) < options_.min_score_threshold()) {
+          score < options_.min_score_threshold()) {
         break;
       }
-      const Location location(detection.location_data());
+      const auto box = RelativeRect(detection_at(index), frame);
       bool suppressed = false;
       // The current detection is suppressed iff there exists a retained
       // detection, whose location overlaps more than the specified
       // threshold with the location of the current detection.
-      for (const auto& retained_location : retained_locations) {
-        float similarity;
-        if (cc->Inputs().HasTag(kImageTag)) {
-          const auto& frame = cc->Inputs().Tag(kImageTag).Get<ImageFrame>();
-          similarity = OverlapSimilarity(frame.Width(), frame.Height(),
-                                         options_.overlap_type(),
-                                         retained_location, location);
-        } else {
-          similarity = OverlapSimilarity(options_.overlap_type(),
-                                         retained_location, location);
-        }
+      for (const auto& retained_box : retained_boxes) {
+        const float similarity =
+            OverlapSimilarity(options_.overlap_type(), retained_box, box);
         if (similarity > options_.min_suppression_threshold()) {
           suppressed = true;
           break;
         }
       }
       if (!suppressed) {
-        output_detections->push_back(detection);
-        retained_locations.push_back(location);
+        retain(index);
+        retained_boxes.push_back(box);
       }
-      if (output_detections->size() >= max_num_detections) {
+      if (retained_boxes.size() >= max_num_detections) {
         break;
       }
     }

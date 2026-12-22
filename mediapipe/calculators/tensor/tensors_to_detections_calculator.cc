@@ -211,9 +211,10 @@ class TensorsToDetectionsCalculator : public Node {
 
   absl::Status LoadOptions(CalculatorContext* cc);
   absl::Status GpuInit(CalculatorContext* cc);
-  absl::Status DecodeBoxes(const float* raw_boxes,
-                           const std::vector<Anchor>& anchors,
-                           std::vector<float>* boxes);
+  void DecodeBox(const float* raw_box, const Anchor& anchor, float* box);
+  void AppendDetection(const float* box, absl::Span<const float> scores,
+                       absl::Span<const int> classes,
+                       std::vector<Detection>* output_detections);
   absl::Status ConvertToDetections(const float* detection_boxes,
                                    const float* detection_scores,
                                    const int* detection_classes,
@@ -223,6 +224,7 @@ class TensorsToDetectionsCalculator : public Node {
                                absl::Span<const int> class_ids,
                                bool flip_vertically);
   bool IsClassIndexAllowed(int class_index);
+  std::vector<int> allowed_class_indices_;
 
   int num_classes_ = 0;
   int num_boxes_ = 0;
@@ -406,11 +408,6 @@ absl::Status TensorsToDetectionsCalculator::ProcessCPU(
       return absl::InvalidArgumentError(
           "The dimensions of score Tensor must be 3 or 4.");
     }
-    auto raw_box_view = raw_box_tensor->GetCpuReadView();
-    auto raw_boxes = raw_box_view.buffer<float>();
-    auto raw_scores_view = raw_score_tensor->GetCpuReadView();
-    auto raw_scores = raw_scores_view.buffer<float>();
-
     // TODO: Support other options to load anchors.
     if (!anchors_init_) {
       if (input_tensors.size() == kNumInputTensorsWithAnchors) {
@@ -419,7 +416,7 @@ absl::Status TensorsToDetectionsCalculator::ProcessCPU(
         RET_CHECK_EQ(anchor_tensor->shape().dims.size(), 2);
         RET_CHECK_EQ(anchor_tensor->shape().dims[0], num_boxes_);
         RET_CHECK_EQ(anchor_tensor->shape().dims[1], kNumCoordsPerBox);
-        auto anchor_view = anchor_tensor->GetCpuReadView();
+        ABSL_ASSIGN_OR_RETURN(auto anchor_view, anchor_tensor->TryGetCpuReadView());
         auto raw_anchors = anchor_view.buffer<float>();
         ConvertRawValuesToAnchors(raw_anchors, num_boxes_, &anchors_);
       } else if (!kInAnchors(cc).IsEmpty()) {
@@ -429,44 +426,47 @@ absl::Status TensorsToDetectionsCalculator::ProcessCPU(
       }
       anchors_init_ = true;
     }
-    std::vector<float> boxes(num_boxes_ * num_coords_);
-    ABSL_RETURN_IF_ERROR(DecodeBoxes(raw_boxes, anchors_, &boxes));
-
-    std::vector<float> detection_scores(num_boxes_);
-    std::vector<int> detection_classes(num_boxes_);
-
-    // Filter classes by scores.
+    RET_CHECK_GE(anchors_.size(), num_boxes_);
+    ABSL_ASSIGN_OR_RETURN(auto raw_box_view, raw_box_tensor->TryGetCpuReadView());
+    ABSL_ASSIGN_OR_RETURN(auto raw_scores_view, raw_score_tensor->TryGetCpuReadView());
+    const float* raw_boxes = raw_box_view.buffer<float>();
+    const float* raw_scores = raw_scores_view.buffer<float>();
+    std::vector<float> box(num_coords_);
+    const bool sigmoid = options_.sigmoid_score();
+    const bool clip = options_.has_score_clipping_thresh();
+    const float clip_threshold = options_.score_clipping_thresh();
     for (int i = 0; i < num_boxes_; ++i) {
+      if (max_results_ > 0 && output_detections->size() == max_results_) break;
       int class_id = -1;
       float max_score = -std::numeric_limits<float>::max();
-      // Find the top score for box i.
-      for (int score_idx = 0; score_idx < num_classes_; ++score_idx) {
-        if (IsClassIndexAllowed(score_idx)) {
-          auto score = raw_scores[i * num_classes_ + score_idx];
-          if (options_.sigmoid_score()) {
-            if (options_.has_score_clipping_thresh()) {
-              score = score < -options_.score_clipping_thresh()
-                          ? -options_.score_clipping_thresh()
-                          : score;
-              score = score > options_.score_clipping_thresh()
-                          ? options_.score_clipping_thresh()
-                          : score;
-            }
-            score = 1.0f / (1.0f + std::exp(-score));
+      float max_logit = -std::numeric_limits<float>::infinity();
+      const float* scores = raw_scores + i * num_classes_;
+      for (int score_idx : allowed_class_indices_) {
+        float score = scores[score_idx];
+        if (sigmoid) {
+          // A lower logit cannot increase the rounded score. Keep the strict
+          // score comparison so the earliest class still wins saturated ties.
+          if (std::isnan(score) || (class_id >= 0 && score <= max_logit)) continue;
+          max_logit = score;
+          if (clip) {
+            score = std::max(score, -clip_threshold);
+            score = std::min(score, clip_threshold);
           }
-          if (max_score < score) {
-            max_score = score;
-            class_id = score_idx;
-          }
+          score = 1.0f / (1.0f + std::exp(-score));
+        }
+        if (max_score < score) {
+          max_score = score;
+          class_id = score_idx;
         }
       }
-      detection_scores[i] = max_score;
-      detection_classes[i] = class_id;
+      if (!IsClassIndexAllowed(class_id) ||
+          (options_.has_min_score_thresh() && max_score < options_.min_score_thresh())) {
+        continue;
+      }
+      DecodeBox(raw_boxes + i * num_coords_, anchors_[i], box.data());
+      AppendDetection(box.data(), absl::MakeConstSpan(&max_score, 1),
+                      absl::MakeConstSpan(&class_id, 1), output_detections);
     }
-
-    ABSL_RETURN_IF_ERROR(
-        ConvertToDetections(boxes.data(), detection_scores.data(),
-                            detection_classes.data(), output_detections));
   } else {
     // Postprocessing on CPU with postprocessing op (e.g. anchor decoding and
     // non-maximum suppression) within the model.
@@ -784,6 +784,10 @@ absl::Status TensorsToDetectionsCalculator::LoadOptions(CalculatorContext* cc) {
       class_index_set_.values.insert(options_.ignore_classes(i));
     }
   }
+  allowed_class_indices_.clear();
+  for (int i = 0; i < num_classes_; ++i) {
+    if (IsClassIndexAllowed(i)) allowed_class_indices_.push_back(i);
+  }
 
   if (options_.has_tensor_mapping()) {
     RET_CHECK_OK(CheckCustomTensorMapping(options_.tensor_mapping()));
@@ -819,91 +823,85 @@ absl::Status TensorsToDetectionsCalculator::LoadOptions(CalculatorContext* cc) {
   return absl::OkStatus();
 }
 
-absl::Status TensorsToDetectionsCalculator::DecodeBoxes(
-    const float* raw_boxes, const std::vector<Anchor>& anchors,
-    std::vector<float>* boxes) {
-  for (int i = 0; i < num_boxes_; ++i) {
-    const int box_offset = i * num_coords_ + options_.box_coord_offset();
+void TensorsToDetectionsCalculator::DecodeBox(
+    const float* raw_box, const Anchor& anchor, float* box) {
+  const int box_offset = options_.box_coord_offset();
 
-    float y_center = 0.0;
-    float x_center = 0.0;
-    float h = 0.0;
-    float w = 0.0;
-    // TODO
-    switch (box_output_format_) {
-      case mediapipe::TensorsToDetectionsCalculatorOptions::UNSPECIFIED:
-      case mediapipe::TensorsToDetectionsCalculatorOptions::YXHW:
-        y_center = raw_boxes[box_offset];
-        x_center = raw_boxes[box_offset + 1];
-        h = raw_boxes[box_offset + 2];
-        w = raw_boxes[box_offset + 3];
-        break;
-      case mediapipe::TensorsToDetectionsCalculatorOptions::XYWH:
-        x_center = raw_boxes[box_offset];
-        y_center = raw_boxes[box_offset + 1];
-        w = raw_boxes[box_offset + 2];
-        h = raw_boxes[box_offset + 3];
-        break;
-      case mediapipe::TensorsToDetectionsCalculatorOptions::XYXY:
-        x_center = (-raw_boxes[box_offset] + raw_boxes[box_offset + 2]) / 2;
-        y_center = (-raw_boxes[box_offset + 1] + raw_boxes[box_offset + 3]) / 2;
-        w = raw_boxes[box_offset + 2] + raw_boxes[box_offset];
-        h = raw_boxes[box_offset + 3] + raw_boxes[box_offset + 1];
-        break;
-    }
-    x_center =
-        x_center / options_.x_scale() * anchors[i].w() + anchors[i].x_center();
-    y_center =
-        y_center / options_.y_scale() * anchors[i].h() + anchors[i].y_center();
+  float y_center = 0.0;
+  float x_center = 0.0;
+  float h = 0.0;
+  float w = 0.0;
+  switch (box_output_format_) {
+    case mediapipe::TensorsToDetectionsCalculatorOptions::UNSPECIFIED:
+    case mediapipe::TensorsToDetectionsCalculatorOptions::YXHW:
+      y_center = raw_box[box_offset];
+      x_center = raw_box[box_offset + 1];
+      h = raw_box[box_offset + 2];
+      w = raw_box[box_offset + 3];
+      break;
+    case mediapipe::TensorsToDetectionsCalculatorOptions::XYWH:
+      x_center = raw_box[box_offset];
+      y_center = raw_box[box_offset + 1];
+      w = raw_box[box_offset + 2];
+      h = raw_box[box_offset + 3];
+      break;
+    case mediapipe::TensorsToDetectionsCalculatorOptions::XYXY:
+      x_center = (-raw_box[box_offset] + raw_box[box_offset + 2]) / 2;
+      y_center = (-raw_box[box_offset + 1] + raw_box[box_offset + 3]) / 2;
+      w = raw_box[box_offset + 2] + raw_box[box_offset];
+      h = raw_box[box_offset + 3] + raw_box[box_offset + 1];
+      break;
+  }
+  x_center =
+      x_center / options_.x_scale() * anchor.w() + anchor.x_center();
+  y_center =
+      y_center / options_.y_scale() * anchor.h() + anchor.y_center();
 
-    if (options_.apply_exponential_on_box_size()) {
-      h = std::exp(h / options_.h_scale()) * anchors[i].h();
-      w = std::exp(w / options_.w_scale()) * anchors[i].w();
-    } else {
-      h = h / options_.h_scale() * anchors[i].h();
-      w = w / options_.w_scale() * anchors[i].w();
-    }
-
-    const float ymin = y_center - h / 2.f;
-    const float xmin = x_center - w / 2.f;
-    const float ymax = y_center + h / 2.f;
-    const float xmax = x_center + w / 2.f;
-
-    (*boxes)[i * num_coords_ + 0] = ymin;
-    (*boxes)[i * num_coords_ + 1] = xmin;
-    (*boxes)[i * num_coords_ + 2] = ymax;
-    (*boxes)[i * num_coords_ + 3] = xmax;
-
-    if (options_.num_keypoints()) {
-      for (int k = 0; k < options_.num_keypoints(); ++k) {
-        const int offset = i * num_coords_ + options_.keypoint_coord_offset() +
-                           k * options_.num_values_per_keypoint();
-
-        float keypoint_y = 0.0;
-        float keypoint_x = 0.0;
-        switch (box_output_format_) {
-          case mediapipe::TensorsToDetectionsCalculatorOptions::UNSPECIFIED:
-          case mediapipe::TensorsToDetectionsCalculatorOptions::YXHW:
-            keypoint_y = raw_boxes[offset];
-            keypoint_x = raw_boxes[offset + 1];
-            break;
-          case mediapipe::TensorsToDetectionsCalculatorOptions::XYWH:
-          case mediapipe::TensorsToDetectionsCalculatorOptions::XYXY:
-            keypoint_x = raw_boxes[offset];
-            keypoint_y = raw_boxes[offset + 1];
-            break;
-        }
-
-        (*boxes)[offset] = keypoint_x / options_.x_scale() * anchors[i].w() +
-                           anchors[i].x_center();
-        (*boxes)[offset + 1] =
-            keypoint_y / options_.y_scale() * anchors[i].h() +
-            anchors[i].y_center();
-      }
-    }
+  if (options_.apply_exponential_on_box_size()) {
+    h = std::exp(h / options_.h_scale()) * anchor.h();
+    w = std::exp(w / options_.w_scale()) * anchor.w();
+  } else {
+    h = h / options_.h_scale() * anchor.h();
+    w = w / options_.w_scale() * anchor.w();
   }
 
-  return absl::OkStatus();
+  const float ymin = y_center - h / 2.f;
+  const float xmin = x_center - w / 2.f;
+  const float ymax = y_center + h / 2.f;
+  const float xmax = x_center + w / 2.f;
+
+  box[0] = ymin;
+  box[1] = xmin;
+  box[2] = ymax;
+  box[3] = xmax;
+
+  if (options_.num_keypoints()) {
+    for (int k = 0; k < options_.num_keypoints(); ++k) {
+      const int offset = options_.keypoint_coord_offset() +
+                         k * options_.num_values_per_keypoint();
+
+      float keypoint_y = 0.0;
+      float keypoint_x = 0.0;
+      switch (box_output_format_) {
+        case mediapipe::TensorsToDetectionsCalculatorOptions::UNSPECIFIED:
+        case mediapipe::TensorsToDetectionsCalculatorOptions::YXHW:
+          keypoint_y = raw_box[offset];
+          keypoint_x = raw_box[offset + 1];
+          break;
+        case mediapipe::TensorsToDetectionsCalculatorOptions::XYWH:
+        case mediapipe::TensorsToDetectionsCalculatorOptions::XYXY:
+          keypoint_x = raw_box[offset];
+          keypoint_y = raw_box[offset + 1];
+          break;
+      }
+
+      box[offset] = keypoint_x / options_.x_scale() * anchor.w() +
+                         anchor.x_center();
+      box[offset + 1] =
+          keypoint_y / options_.y_scale() * anchor.h() +
+          anchor.y_center();
+    }
+  }
 }
 
 absl::Status TensorsToDetectionsCalculator::ConvertToDetections(
@@ -914,46 +912,52 @@ absl::Status TensorsToDetectionsCalculator::ConvertToDetections(
     if (max_results_ > 0 && output_detections->size() == max_results_) {
       break;
     }
-    const int box_offset = i * num_coords_;
-    Detection detection = ConvertToDetection(
-        /*box_ymin=*/detection_boxes[box_offset + box_indices_[0]],
-        /*box_xmin=*/detection_boxes[box_offset + box_indices_[1]],
-        /*box_ymax=*/detection_boxes[box_offset + box_indices_[2]],
-        /*box_xmax=*/detection_boxes[box_offset + box_indices_[3]],
-        absl::MakeConstSpan(detection_scores + i, classes_per_detection_),
-        absl::MakeConstSpan(detection_classes + i, classes_per_detection_),
-        options_.flip_vertically());
-    // if all the scores and classes are filtered out, we skip the empty
-    // detection.
-    if (detection.score().empty()) {
-      continue;
-    }
-    const auto& bbox = detection.location_data().relative_bounding_box();
-    if (bbox.width() < 0 || bbox.height() < 0 || std::isnan(bbox.width()) ||
-        std::isnan(bbox.height())) {
-      // Decoded detection boxes could have negative values for width/height due
-      // to model prediction. Filter out those boxes since some downstream
-      // calculators may assume non-negative values. (b/171391719)
-      continue;
-    }
-    // Add keypoints.
-    if (options_.num_keypoints() > 0) {
-      auto* location_data = detection.mutable_location_data();
-      for (int kp_id = 0; kp_id < options_.num_keypoints() *
-                                      options_.num_values_per_keypoint();
-           kp_id += options_.num_values_per_keypoint()) {
-        auto keypoint = location_data->add_relative_keypoints();
-        const int keypoint_index =
-            box_offset + options_.keypoint_coord_offset() + kp_id;
-        keypoint->set_x(detection_boxes[keypoint_index + 0]);
-        keypoint->set_y(options_.flip_vertically()
-                            ? 1.f - detection_boxes[keypoint_index + 1]
-                            : detection_boxes[keypoint_index + 1]);
-      }
-    }
-    output_detections->emplace_back(detection);
+    AppendDetection(detection_boxes + i * num_coords_,
+                    absl::MakeConstSpan(detection_scores + i, classes_per_detection_),
+                    absl::MakeConstSpan(detection_classes + i, classes_per_detection_),
+                    output_detections);
   }
   return absl::OkStatus();
+}
+
+void TensorsToDetectionsCalculator::AppendDetection(
+    const float* box, absl::Span<const float> scores, absl::Span<const int> classes,
+    std::vector<Detection>* output_detections) {
+  Detection detection = ConvertToDetection(
+      /*box_ymin=*/box[box_indices_[0]],
+      /*box_xmin=*/box[box_indices_[1]],
+      /*box_ymax=*/box[box_indices_[2]],
+      /*box_xmax=*/box[box_indices_[3]],
+      scores, classes, options_.flip_vertically());
+  // if all the scores and classes are filtered out, we skip the empty
+  // detection.
+  if (detection.score().empty()) {
+    return;
+  }
+  const auto& bbox = detection.location_data().relative_bounding_box();
+  if (bbox.width() < 0 || bbox.height() < 0 || std::isnan(bbox.width()) ||
+      std::isnan(bbox.height())) {
+    // Decoded detection boxes could have negative values for width/height due
+    // to model prediction. Filter out those boxes since some downstream
+    // calculators may assume non-negative values. (b/171391719)
+    return;
+  }
+  // Add keypoints.
+  if (options_.num_keypoints() > 0) {
+    auto* location_data = detection.mutable_location_data();
+    for (int kp_id = 0; kp_id < options_.num_keypoints() *
+                                    options_.num_values_per_keypoint();
+         kp_id += options_.num_values_per_keypoint()) {
+      auto keypoint = location_data->add_relative_keypoints();
+      const int keypoint_index =
+          options_.keypoint_coord_offset() + kp_id;
+      keypoint->set_x(box[keypoint_index + 0]);
+      keypoint->set_y(options_.flip_vertically()
+                          ? 1.f - box[keypoint_index + 1]
+                          : box[keypoint_index + 1]);
+    }
+  }
+  output_detections->push_back(std::move(detection));
 }
 
 Detection TensorsToDetectionsCalculator::ConvertToDetection(

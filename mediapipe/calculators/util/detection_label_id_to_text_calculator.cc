@@ -115,15 +115,15 @@ absl::Status DetectionLabelIdToTextCalculator::Open(CalculatorContext* cc) {
 }
 
 absl::Status DetectionLabelIdToTextCalculator::Process(CalculatorContext* cc) {
-  std::vector<Detection> output_detections;
-  for (const auto& input_detection :
-       cc->Inputs().Index(0).Get<std::vector<Detection>>()) {
-    output_detections.push_back(input_detection);
-    Detection& output_detection = output_detections.back();
+  std::vector<Detection> output_detections =
+      cc->Inputs().Index(0).Get<std::vector<Detection>>();
+  const auto& label_map = GetLabelMap(cc);
+  for (Detection& output_detection : output_detections) {
     bool has_text_label = false;
     for (const int32_t label_id : output_detection.label_id()) {
-      if (GetLabelMap(cc).contains(label_id)) {
-        auto item = GetLabelMap(cc).at(label_id);
+      const auto it = label_map.find(label_id);
+      if (it != label_map.end()) {
+        const LabelMapItem& item = it->second;
         output_detection.add_label(item.name());
         if (item.has_display_name()) {
           output_detection.add_display_name(item.display_name());
@@ -137,7 +137,7 @@ absl::Status DetectionLabelIdToTextCalculator::Process(CalculatorContext* cc) {
     }
   }
   cc->Outputs().Index(0).AddPacket(
-      MakePacket<std::vector<Detection>>(output_detections)
+      MakePacket<std::vector<Detection>>(std::move(output_detections))
           .At(cc->InputTimestamp()));
   return absl::OkStatus();
 }
