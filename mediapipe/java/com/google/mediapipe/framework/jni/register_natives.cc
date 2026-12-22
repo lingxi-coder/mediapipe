@@ -106,6 +106,8 @@ void RegisterGraphNatives(JNIEnv* env) {
   AddJNINativeMethod(&graph_methods, graph, "nativeLoadBinaryGraphBytes",
                      "(J[B)V",
                      (void*)&GRAPH_METHOD(nativeLoadBinaryGraphBytes));
+  AddJNINativeMethod(&graph_methods, graph, "nativeExpandSubgraphs", "([B)[B",
+                     (void*)&GRAPH_METHOD(nativeExpandSubgraphs));
   std::string packet_callback_name = class_registry.GetClassName(
       mediapipe::android::ClassRegistry::kPacketCallbackClassName);
   std::string native_add_packet_callback_signature =
@@ -134,6 +136,8 @@ void RegisterGraphNatives(JNIEnv* env) {
                      (void*)&GRAPH_METHOD(nativeWaitUntilGraphIdle));
   AddJNINativeMethod(&graph_methods, graph, "nativeWaitUntilGraphDone", "(J)V",
                      (void*)&GRAPH_METHOD(nativeWaitUntilGraphDone));
+  AddJNINativeMethod(&graph_methods, graph, "nativeCancelGraph", "(J)V",
+                     (void*)&GRAPH_METHOD(nativeCancelGraph));
   AddJNINativeMethod(&graph_methods, graph, "nativeReleaseGraph", "(J)V",
                      (void*)&GRAPH_METHOD(nativeReleaseGraph));
   AddJNINativeMethod(&graph_methods, graph, "nativeGetProfiler", "(J)J",

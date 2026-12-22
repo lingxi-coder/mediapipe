@@ -195,6 +195,8 @@ class Graph {
   std::string graph_type();
   // Initializes CalculatorGraph |graph| using the loaded graph-configs.
   absl::Status InitializeGraph(CalculatorGraph* graph);
+  absl::Status InitializeAndStartGraph(JNIEnv* env);
+  void ClearRunningGraph();
 
   // CalculatorGraphConfigs for the calculator graph and subgraphs.
   std::vector<CalculatorGraphConfig> graph_configs_;
@@ -247,6 +249,12 @@ class Graph {
   // Open().
   std::map<std::string, Packet> stream_headers_;
 
+  // Java serializes graph operations except CancelGraph. Publish and retire
+  // the graph under this mutex so cancellation can also run during a wait.
+  absl::Mutex running_graph_mutex_;
+  enum class StartState { kIdle, kStarting, kCancelRequested };
+  StartState start_state_ ABSL_GUARDED_BY(running_graph_mutex_) =
+      StartState::kIdle;
   std::unique_ptr<CalculatorGraph> running_graph_;
   CalculatorGraph::GraphInputStreamAddMode graph_input_stream_add_mode_ =
       CalculatorGraph::GraphInputStreamAddMode::WAIT_TILL_NOT_FULL;

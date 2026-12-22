@@ -3431,7 +3431,10 @@ TEST(CalculatorGraph, SetInputStreamMaxQueueSizeWorksSlowCalculator) {
         input_stream: 'in_2'
         max_queue_size: 100
       )pb");
+  std::atomic<int> unthrottled_inputs{0};
   CalculatorGraph graph;
+  MP_ASSERT_OK(graph.SetInputStreamUnthrottledCallback(
+      [&] { ++unthrottled_inputs; }));
   MP_ASSERT_OK(graph.Initialize(config));
   graph.SetGraphInputStreamAddMode(
       CalculatorGraph::GraphInputStreamAddMode::ADD_IF_NOT_FULL);
@@ -3458,6 +3461,7 @@ TEST(CalculatorGraph, SetInputStreamMaxQueueSizeWorksSlowCalculator) {
   for (int i = 1; i < 20; ++i, ++timestamp) {
     // Wait for the calculator to begin its Process call.
     calc_entered_process.Acquire(1);
+    EXPECT_EQ(unthrottled_inputs.load(), i);
     // Now the calculator is stuck processing a packet. We can queue up
     // another one.
     MP_EXPECT_OK(

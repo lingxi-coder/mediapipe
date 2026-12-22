@@ -157,6 +157,16 @@ public class Graph {
     return getCalculatorGraphConfig(ProtoUtil.getExtensionRegistry());
   }
 
+  /** Expands the registered subgraphs in a config without initializing a graph. */
+  public static CalculatorGraphConfig expandSubgraphs(
+      CalculatorGraphConfig config, ExtensionRegistryLite registry) {
+    try {
+      return CalculatorGraphConfig.parseFrom(nativeExpandSubgraphs(config.toByteArray()), registry);
+    } catch (InvalidProtocolBufferException e) {
+      throw new IllegalStateException("Couldn't parse the expanded calculator graph", e);
+    }
+  }
+
   /**
    * Adds a {@link PacketCallback} to the context for callback during graph running.
    *
@@ -558,13 +568,13 @@ public class Graph {
     nativeSetParentGlContext(nativeGraphHandle, javaGlContext);
   }
 
-  /**
-   * Cancels the running graph.
-   */
-  public synchronized void cancelGraph() {
-    Preconditions.checkState(
-        nativeGraphHandle != 0, "Invalid context, tearDown() might have been called already.");
-    nativeCancelGraph(nativeGraphHandle);
+  /** Requests cancellation while the graph is starting or running. */
+  public void cancelGraph() {
+    synchronized (terminationLock) {
+      Preconditions.checkState(
+          nativeGraphHandle != 0, "Invalid context, tearDown() might have been called already.");
+      nativeCancelGraph(nativeGraphHandle);
+    }
   }
 
   /** Returns {@link GraphProfiler}. */
@@ -662,6 +672,8 @@ public class Graph {
   private native void nativeSetGraphOptions(long context, byte[] data);
 
   private native byte[] nativeGetCalculatorGraphConfig(long context);
+
+  private static native byte[] nativeExpandSubgraphs(byte[] config);
 
   private native void nativeRunGraphUntilClose(long context, String[] streamNames, long[] packets);
 

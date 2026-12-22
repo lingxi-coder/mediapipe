@@ -108,6 +108,10 @@ JNIEXPORT void JNICALL MEDIAPIPE_SURFACE_OUTPUT_METHOD(nativeSetSurface)(
                                       surface_holder->surface))
               << "eglDestroySurface failed:" << eglGetError();
         }
+        ++surface_holder->generation;
+        surface_holder->surface = EGL_NO_SURFACE;
+        surface_holder->owned = false;
+        surface_holder->rendering_enabled = false;
         EGLSurface egl_surface = EGL_NO_SURFACE;
         if (surface) {
           EGLint surface_attr[] = {EGL_NONE};
@@ -152,6 +156,7 @@ JNIEXPORT void JNICALL MEDIAPIPE_SURFACE_OUTPUT_METHOD(nativeSetEglSurface)(
     if (surface_holder->owned) {
       old_surface = surface_holder->surface;
     }
+    ++surface_holder->generation;
     surface_holder->surface = egl_surface;
     surface_holder->owned = false;
     surface_holder->rendering_enabled = egl_surface != EGL_NO_SURFACE;

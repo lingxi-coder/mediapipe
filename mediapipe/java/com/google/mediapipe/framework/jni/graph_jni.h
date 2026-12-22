@@ -58,6 +58,9 @@ JNIEXPORT void JNICALL GRAPH_METHOD(nativeSetGraphOptions)(JNIEnv* env,
 JNIEXPORT jbyteArray JNICALL GRAPH_METHOD(nativeGetCalculatorGraphConfig)(
     JNIEnv* env, jobject thiz, jlong context);
 
+JNIEXPORT jbyteArray JNICALL GRAPH_METHOD(nativeExpandSubgraphs)(
+    JNIEnv* env, jclass clazz, jbyteArray data);
+
 JNIEXPORT void JNICALL GRAPH_METHOD(nativeAddPacketCallback)(
     JNIEnv* env, jobject thiz, jlong context, jstring stream_name,
     jobject callback);

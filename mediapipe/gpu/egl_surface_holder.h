@@ -16,6 +16,7 @@
 #define MEDIAPIPE_GPU_EGL_SURFACE_HOLDER_H_
 
 #include <atomic>
+#include <cstdint>
 
 #include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"    // from @com_google_absl
@@ -35,6 +36,8 @@ struct EglSurfaceHolder {
   // grab this inside the callable passed to them.
   absl::Mutex mutex;
   EGLSurface surface ABSL_GUARDED_BY(mutex) = EGL_NO_SURFACE;
+  // EGL handles can be recycled when a SurfaceView is recreated.
+  uint64_t generation ABSL_GUARDED_BY(mutex) = 0;
   // True if MediaPipe created the surface and is responsible for destroying it.
   bool owned ABSL_GUARDED_BY(mutex) = false;
   // The UI can stop new draws while the owner drains an in-flight swap.

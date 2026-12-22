@@ -302,6 +302,12 @@ class CalculatorGraph {
   absl::Status SetInputStreamMaxQueueSize(const std::string& stream_name,
                                           int max_queue_size);
 
+  // Signals that a throttled graph input can accept packets again. Set this
+  // before Initialize(). The callback may run on any thread and must not block
+  // or call back into the graph. Producers must recheck availability after it
+  // fires because other producers may have consumed the available capacity.
+  absl::Status SetInputStreamUnthrottledCallback(std::function<void()> callback);
+
   // Check if an input stream exists in the graph
   bool HasInputStream(const std::string& name);
 
@@ -746,6 +752,7 @@ class CalculatorGraph {
 
   // Optional error callback set by client.
   std::function<void(const absl::Status&)> error_callback_;
+  std::function<void()> input_stream_unthrottled_callback_;
 
   // True if the default executor uses the application thread.
   bool use_application_thread_ = false;

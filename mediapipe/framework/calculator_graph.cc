@@ -1104,6 +1104,14 @@ absl::Status CalculatorGraph::SetInputStreamMaxQueueSize(
   return absl::OkStatus();
 }
 
+absl::Status CalculatorGraph::SetInputStreamUnthrottledCallback(
+    std::function<void()> callback) {
+  RET_CHECK(!initialized_)
+      << "SetInputStreamUnthrottledCallback must be called before Initialize()";
+  input_stream_unthrottled_callback_ = std::move(callback);
+  return absl::OkStatus();
+}
+
 bool CalculatorGraph::HasInputStream(const std::string& stream_name) {
   return mediapipe::FindOrNull(graph_input_streams_, stream_name) != nullptr;
 }
@@ -1261,6 +1269,7 @@ void CalculatorGraph::UpdateThrottledNodes(InputStreamManager* stream,
   }
   ABSL_CHECK(upstream_nodes);
   std::vector<CalculatorNode*> nodes_to_schedule;
+  bool notify_input = false;
 
   {
     absl::MutexLock lock(full_input_streams_mutex_);
@@ -1297,6 +1306,7 @@ void CalculatorGraph::UpdateThrottledNodes(InputStreamManager* stream,
           // Note: !is_throttled implies was_throttled, but not vice versa.
           if (!is_throttled) {
             scheduler_.UnthrottledGraphInputStream();
+            notify_input = true;
           } else if (!was_throttled && is_throttled) {
             scheduler_.ThrottledGraphInputStream();
           }
@@ -1314,6 +1324,9 @@ void CalculatorGraph::UpdateThrottledNodes(InputStreamManager* stream,
     *stream_was_full = stream_is_full;
   }
 
+  if (notify_input && input_stream_unthrottled_callback_) {
+    input_stream_unthrottled_callback_();
+  }
   if (!nodes_to_schedule.empty()) {
     scheduler_.ScheduleUnthrottledReadyNodes(nodes_to_schedule);
   }

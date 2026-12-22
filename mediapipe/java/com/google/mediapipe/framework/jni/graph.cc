@@ -437,7 +437,7 @@ absl::Status Graph::RunGraphUntilClose(JNIEnv* env) {
   absl::Status status = InitializeGraph(&calculator_graph);
   if (!status.ok()) {
     ABSL_LOG(ERROR) << status.message();
-    running_graph_.reset(nullptr);
+    ClearRunningGraph();
     return status;
   }
   // TODO: gpu & services set up!
@@ -451,12 +451,29 @@ absl::Status Graph::StartRunningGraph(JNIEnv* env) {
   if (running_graph_) {
     return absl::InternalError("Graph is already running.");
   }
+  {
+    absl::MutexLock lock(&running_graph_mutex_);
+    start_state_ = StartState::kStarting;
+  }
+  absl::Status status = InitializeAndStartGraph(env);
+  {
+    absl::MutexLock lock(&running_graph_mutex_);
+    if (start_state_ == StartState::kCancelRequested && running_graph_) {
+      // A request before the scheduler started could only record cancellation.
+      running_graph_->Cancel();
+    }
+    start_state_ = StartState::kIdle;
+  }
+  return status;
+}
+
+absl::Status Graph::InitializeAndStartGraph(JNIEnv* env) {
   // Get a global reference to the packet class, so it can be used in other
   // native thread for call back.
   SetPacketJavaClass(env);
   // Running as a synchronized mode, the same Java thread is available
   // throughout the run.
-  running_graph_.reset(new CalculatorGraph());
+  auto graph = std::make_unique<CalculatorGraph>();
   if (VLOG_IS_ON(2)) {
     ABSL_LOG(INFO) << "input packet streams:";
     for (auto& name : graph_config()->input_stream()) {
@@ -466,40 +483,43 @@ absl::Status Graph::StartRunningGraph(JNIEnv* env) {
   absl::Status status;
 #if !MEDIAPIPE_DISABLE_GPU
   if (gpu_resources_) {
-    status = running_graph_->SetGpuResources(gpu_resources_);
+    status = graph->SetGpuResources(gpu_resources_);
     if (!status.ok()) {
       ABSL_LOG(ERROR) << status.message();
-      running_graph_.reset(nullptr);
       return status;
     }
   }
 #endif  // !MEDIAPIPE_DISABLE_GPU
 
   for (const auto& service_packet : service_packets_) {
-    status = running_graph_->SetServicePacket(*service_packet.first,
-                                              service_packet.second);
+    status =
+        graph->SetServicePacket(*service_packet.first, service_packet.second);
     if (!status.ok()) {
       ABSL_LOG(ERROR) << status.message();
-      running_graph_.reset(nullptr);
       return status;
     }
   }
 
-  status = InitializeGraph(running_graph_.get());
+  status = InitializeGraph(graph.get());
   if (!status.ok()) {
     ABSL_LOG(ERROR) << status.message();
-    running_graph_.reset(nullptr);
     return status;
   }
   // Set the mode for adding packets to graph input streams.
-  running_graph_->SetGraphInputStreamAddMode(graph_input_stream_add_mode_);
+  graph->SetGraphInputStreamAddMode(graph_input_stream_add_mode_);
 
+  {
+    absl::MutexLock lock(&running_graph_mutex_);
+    if (start_state_ == StartState::kCancelRequested) {
+      return absl::CancelledError("Graph startup was cancelled.");
+    }
+    running_graph_ = std::move(graph);
+  }
   ABSL_LOG(INFO) << "Start running the graph, waiting for inputs.";
-  status =
-      running_graph_->StartRun(CreateCombinedSidePackets(), stream_headers_);
+  status = running_graph_->StartRun(CreateCombinedSidePackets(), stream_headers_);
   if (!status.ok()) {
     ABSL_LOG(ERROR) << status;
-    running_graph_.reset(nullptr);
+    ClearRunningGraph();
     return status;
   }
   return absl::OkStatus();
@@ -566,7 +586,7 @@ absl::Status Graph::WaitUntilDone(JNIEnv* env) {
     return absl::FailedPreconditionError("Graph must be running.");
   }
   absl::Status status = running_graph_->WaitUntilDone();
-  running_graph_.reset(nullptr);
+  ClearRunningGraph();
   return status;
 }
 
@@ -619,7 +639,19 @@ void Graph::SetServicePacket(const GraphServiceBase& service, Packet packet) {
   service_packets_[&service] = std::move(packet);
 }
 
+void Graph::ClearRunningGraph() {
+  std::unique_ptr<CalculatorGraph> retired;
+  {
+    absl::MutexLock lock(&running_graph_mutex_);
+    retired = std::move(running_graph_);
+  }
+}
+
 void Graph::CancelGraph() {
+  absl::MutexLock lock(&running_graph_mutex_);
+  if (start_state_ == StartState::kStarting) {
+    start_state_ = StartState::kCancelRequested;
+  }
   if (running_graph_) {
     running_graph_->Cancel();
   }
